@@ -105,55 +105,9 @@ struct SettingsView: View {
                                       }
                                   },
                                   move: { settings.move($0, to: $1) }) { metric, _ in
-                    HStack(spacing: 8) {
-                        Image(systemName: metric.symbol).frame(width: 20).foregroundStyle(.secondary)
-                        Toggle(metric.title, isOn: Binding(
-                            get: { settings.configuration.enabled.contains(metric) },
-                            set: { settings.setEnabled(metric, $0) }
-                        )).toggleStyle(.checkbox)
-                            .disabled(!settings.capabilities.supports(metric))
-                            .fixedSize(horizontal: true, vertical: false)
-                        if metric == .memory {
-                            Toggle(L10n.text("Swap 상세"), isOn: Binding(
-                                get: { settings.showsSwapDetails },
-                                set: { settings.setShowsSwapDetails($0) }
-                            )).toggleStyle(.checkbox)
-                                .font(.system(size: 10))
-                                .fixedSize(horizontal: true, vertical: false)
-                                .disabled(!settings.configuration.enabled.contains(.memory))
-                                .help(L10n.text("체크하면 Swap 바 그래프와 사용·할당 여유를 표시합니다. 해제하면 사용량/현재 할당량 한 줄만 표시합니다."))
-                        }
-                        if metric == .cooling {
-                            TemperatureMenuPicker(settings: settings)
-                        }
-                        if metric == .network || metric == .disk {
-                            ActivityRatePicker(metric: metric, settings: settings)
-                        }
-                        Spacer(minLength: 8)
-                        if metric == .cooling {
-                            Text(L10n.text("팬 설정")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
-                            CoolingModePicker(canControl: coolingReading?.canControl == true)
-                                .labelsHidden().frame(width: 110)
-                                .disabled(!settings.configuration.enabled.contains(.cooling))
-                        } else if metric == .ssd {
-                            Text(L10n.text("체크 주기")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
-                            Picker(L10n.text("SSD 체크 주기"), selection: Binding(
-                                get: { settings.configuration.storageInterval },
-                                set: { settings.setStorageInterval($0) }
-                            )) {
-                                ForEach(StoragePollingInterval.allCases) { Text($0.title).tag($0.rawValue) }
-                            }.labelsHidden().frame(width: 110)
-                                .disabled(!settings.configuration.enabled.contains(.ssd))
-                        } else {
-                            Text(L10n.text("그래프")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
-                            Picker(L10n.text("\(metric.title) 그래프 형식"), selection: Binding(
-                                get: { settings.charts.style(for: metric) },
-                                set: { settings.setChartStyle($0, for: metric) }
-                            )) {
-                                ForEach(ChartStyle.available(for: metric)) { Text($0.title).tag($0) }
-                            }.labelsHidden().frame(width: 110)
-                                .disabled(!settings.configuration.enabled.contains(metric))
-                        }
+                    Group {
+                        if metric == .cooling { coolingSettings }
+                        else { monitoringRow(for: metric) }
                     }.padding(4)
                 }.background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
                 Text(L10n.text("오른쪽 손잡이를 드래그하여 배치 순서를 바꿉니다. 끄면 표시와 데이터 수집이 함께 중단됩니다."))
@@ -197,6 +151,91 @@ struct SettingsView: View {
             WindowLayoutSettingsView(service: monitor.windowLayout)
         }.font(.system(size: 12))
     }
+
+    private func metricToggle(_ metric: Metric) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: metric.symbol).frame(width: 20).foregroundStyle(.secondary)
+            Toggle(metric.title, isOn: Binding(
+                get: { settings.configuration.enabled.contains(metric) },
+                set: { settings.setEnabled(metric, $0) }
+            )).toggleStyle(.checkbox)
+                .disabled(!settings.capabilities.supports(metric))
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private var coolingSettings: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                temperatureControls
+                Spacer(minLength: 8)
+                fanSettings(pickerWidth: 110)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                temperatureControls
+                HStack {
+                    Spacer(minLength: 0)
+                    fanSettings(pickerWidth: 150)
+                }
+            }
+        }
+    }
+
+    private var temperatureControls: some View {
+        HStack(spacing: 8) {
+            metricToggle(.cooling)
+            TemperatureMenuPicker(settings: settings)
+        }
+    }
+
+    private func fanSettings(pickerWidth: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Text(L10n.text("팬 설정")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
+            CoolingModePicker(canControl: coolingReading?.canControl == true)
+                .labelsHidden().frame(width: pickerWidth)
+                .disabled(!settings.configuration.enabled.contains(.cooling))
+        }
+    }
+
+    private func monitoringRow(for metric: Metric) -> some View {
+        HStack(spacing: 8) {
+            metricToggle(metric)
+            if metric == .memory {
+                Toggle(L10n.text("Swap 상세"), isOn: Binding(
+                    get: { settings.showsSwapDetails },
+                    set: { settings.setShowsSwapDetails($0) }
+                )).toggleStyle(.checkbox)
+                    .font(.system(size: 10))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(!settings.configuration.enabled.contains(.memory))
+                    .help(L10n.text("체크하면 Swap 바 그래프와 사용·할당 여유를 표시합니다. 해제하면 사용량/현재 할당량 한 줄만 표시합니다."))
+            }
+            if metric == .network || metric == .disk {
+                ActivityRatePicker(metric: metric, settings: settings)
+            }
+            Spacer(minLength: 8)
+            if metric == .ssd {
+                Text(L10n.text("체크 주기")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
+                Picker(L10n.text("SSD 체크 주기"), selection: Binding(
+                    get: { settings.configuration.storageInterval },
+                    set: { settings.setStorageInterval($0) }
+                )) {
+                    ForEach(StoragePollingInterval.allCases) { Text($0.title).tag($0.rawValue) }
+                }.labelsHidden().frame(width: 110)
+                    .disabled(!settings.configuration.enabled.contains(.ssd))
+            } else {
+                Text(L10n.text("그래프")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
+                Picker(L10n.text("\(metric.title) 그래프 형식"), selection: Binding(
+                    get: { settings.charts.style(for: metric) },
+                    set: { settings.setChartStyle($0, for: metric) }
+                )) {
+                    ForEach(ChartStyle.available(for: metric)) { Text($0.title).tag($0) }
+                }.labelsHidden().frame(width: 110)
+                    .disabled(!settings.configuration.enabled.contains(metric))
+            }
+        }
+    }
+
     private var coolingReading: CoolingReading? {
         if case .cooling(let value) = monitor.readings[.cooling]?.value { return value }; return nil
     }

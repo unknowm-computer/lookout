@@ -169,7 +169,7 @@ struct WindowLayoutSettingsView: View {
         if let error = service.maintenance.error ?? service.connectionError { return error }
         if service.needsRefresh || service.registration != .enabled { return L10n.text("창 배치 도우미 등록·연결 설정이 필요합니다.") }
         if let permission = service.state?.permission {
-            return permission.canAccess ? permission.message : "LookoutWindowHelper · " + permission.message
+            return permission.canAccess ? permission.message : "Lookout Window Helper · " + permission.message
         }
         return L10n.text("창 배치 도우미에 연결하는 중입니다.")
     }
@@ -191,7 +191,7 @@ struct WindowLayoutSettingsView: View {
         }
         if service.state?.previewEnabled == true && service.state?.screenRecordingAllowed != true {
             HStack {
-                Text(L10n.text("미리보기를 사용하려면 창 배치 도우미에 화면 기록 권한을 허용해주세요."))
+                Text(L10n.text("미리보기를 사용하려면 Lookout Window Helper에 화면 기록 권한을 허용해주세요."))
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(L10n.text("화면 기록 권한 설정")) { service.requestPreviewPermission() }
