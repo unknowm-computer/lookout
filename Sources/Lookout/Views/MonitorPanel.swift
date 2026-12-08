@@ -14,6 +14,7 @@ struct MonitorPanel: View {
     var initialScreenHeight: CGFloat? = nil
     var selectedMetrics: [Metric]? = nil
     @State private var visible = false
+    @State private var panelOwner = UUID()
     @State private var screenHeight = NSScreen.main?.visibleFrame.height ?? 720
     @State private var headerHeight: CGFloat = 36
     @State private var footerHeight: CGFloat = 36
@@ -141,8 +142,16 @@ struct MonitorPanel: View {
             if let initialScreenHeight { screenHeight = initialScreenHeight }
             visible = presented
         }
-        .onChange(of: presented) { _, value in visible = value }
-        .onDisappear { visible = false }
+        .onChange(of: presented) { _, value in
+            visible = value
+        }
+        .onChange(of: presented ? metrics : nil, initial: true) { _, shown in
+            monitor.setDetailPanelMetrics(shown, owner: panelOwner)
+        }
+        .onDisappear {
+            visible = false
+            monitor.setDetailPanelMetrics(nil, owner: panelOwner)
+        }
     }
 }
 

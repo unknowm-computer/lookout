@@ -165,6 +165,13 @@ private func evaluate(_ engine: inout AlertEngine, _ value: Double?, at time: Do
     #expect(try JSONDecoder().decode(AlertConfiguration.self, from: JSONEncoder().encode(configuration)) == configuration)
     #expect(!configuration.hasEnabledRules(monitored: [.memory]))
     #expect(configuration.hasEnabledRules(monitored: [.cpu]))
+    let duplicateDisabledFirst = AlertConfiguration(rules: [
+        AlertRule(metric: .cpu, enabled: false, threshold: 90, duration: 10),
+        AlertRule(metric: .cpu, enabled: true, threshold: 80, duration: 10),
+        AlertRule(metric: .disk, enabled: true, threshold: 20, duration: 10)
+    ])
+    #expect(!duplicateDisabledFirst.hasEnabledRules(monitored: [.cpu]))
+    #expect(duplicateDisabledFirst.hasEnabledRules(monitored: [.ssd]))
 }
 
 @Test func unsupportedGpuAndInvalidReadingsNeverTrigger() {

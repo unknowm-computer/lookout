@@ -145,3 +145,48 @@ import Testing
     #expect(centerColors[.availablePercentage] == available)
     #expect(MenuBarAccentOverlay(frame: .zero).hitTest(.zero) == nil)
 }
+
+@Test @MainActor func menuBarWidthMatchesRenderedImageAndRenderKeyTracksVisibleChanges() {
+    let grouping = MenuBarGrouping(pairs: [MenuBarPair(.cpu, .cooling), MenuBarPair(.memory, .ssd)])
+    let values = MenuBarValuePreferences(memory: .available, storage: .availablePercentage, temperature: .both)
+    let firstReadings: [Metric: MetricReading] = [
+        .cpu: MetricReading(metric: .cpu, date: Date(), value: .cpu(42.1)),
+        .cooling: MetricReading(metric: .cooling, date: Date(), value: .cooling(CoolingReading(cpu: 61, gpu: 55, fans: [], band: .normal, uptime: 1, canControl: false))),
+        .memory: MetricReading(metric: .memory, date: Date(), value: .memory(MemoryReading(total: 32e9, app: 10e9, wired: 4e9, compressed: 2e9, swap: nil, pressure: .normal))),
+        .ssd: MetricReading(metric: .ssd, date: Date(), value: .storage(DiskCapacityReading(name: "SSD", total: 500e9, available: 120e9)))
+    ]
+    // Minor fractional change that formats identically should produce the same render key.
+    var sameFormatted = firstReadings
+    sameFormatted[.cpu] = MetricReading(metric: .cpu, date: Date(), value: .cpu(42.2))
+    var changedPressure = firstReadings
+    changedPressure[.memory] = MetricReading(metric: .memory, date: Date(), value: .memory(MemoryReading(total: 32e9, app: 10e9, wired: 4e9, compressed: 2e9, swap: nil, pressure: .warning)))
+    var changedTemp = firstReadings
+    changedTemp[.cooling] = MetricReading(metric: .cooling, date: Date(), value: .cooling(CoolingReading(cpu: 62, gpu: 55, fans: [], band: .normal, uptime: 2, canControl: false)))
+
+    for compact in [false, true] {
+        for metrics: [Metric] in [[.cpu, .cooling], [.memory, .ssd], [.cpu, .cooling, .memory, .ssd]] {
+            let measured = MenuBarRenderer.width(metrics: metrics, showAlertSlot: true, compact: compact,
+                                                 grouping: grouping, values: values)
+            let rendered = MenuBarRenderer.presentation(metrics: metrics, readings: firstReadings,
+                                                        showAlertSlot: true, compact: compact,
+                                                        grouping: grouping, values: values).image.size.width
+            #expect(measured == rendered)
+        }
+    }
+
+    let baseKey = MenuBarRenderer.renderKey(metrics: [.cpu, .cooling, .memory, .ssd], readings: firstReadings,
+                                            showAlertSlot: true, grouping: grouping, values: values)
+    let sameKey = MenuBarRenderer.renderKey(metrics: [.cpu, .cooling, .memory, .ssd], readings: sameFormatted,
+                                            showAlertSlot: true, grouping: grouping, values: values)
+    let pressureKey = MenuBarRenderer.renderKey(metrics: [.cpu, .cooling, .memory, .ssd], readings: changedPressure,
+                                                showAlertSlot: true, grouping: grouping, values: values)
+    let tempKey = MenuBarRenderer.renderKey(metrics: [.cpu, .cooling, .memory, .ssd], readings: changedTemp,
+                                            showAlertSlot: true, grouping: grouping, values: values)
+    let alertKey = MenuBarRenderer.renderKey(metrics: [.cpu, .cooling, .memory, .ssd], readings: firstReadings,
+                                             showAlertSlot: true, hasAlert: true, grouping: grouping,
+                                             values: values, alerting: [.cpu])
+    #expect(baseKey == sameKey)
+    #expect(baseKey != pressureKey)
+    #expect(baseKey != tempKey)
+    #expect(baseKey != alertKey)
+}

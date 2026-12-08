@@ -44,15 +44,16 @@ public struct PowerReading: Sendable {
     public let measuredCount: Int
     public let readableCount: Int
     public let totalCount: Int
-    /// nil means the assertions API failed; an empty list means no matching active assertion.
+    public let detailsPending: Bool
+    /// When details are loaded, nil means the assertions API failed and an empty list means no active assertion.
     public let sleepPreventers: [SleepPreventer]?
     public let message: String?
     public init(watts: Double?, processes: [EnergyProcessReading] = [], measuredCount: Int = 0,
                 readableCount: Int = 0, totalCount: Int = 0, sleepPreventers: [SleepPreventer]? = nil,
-                message: String? = nil) {
+                message: String? = nil, detailsPending: Bool = false) {
         self.watts = watts; self.processes = processes; self.measuredCount = measuredCount
         self.readableCount = readableCount; self.totalCount = totalCount
-        self.sleepPreventers = sleepPreventers; self.message = message
+        self.sleepPreventers = sleepPreventers; self.message = message; self.detailsPending = detailsPending
     }
 }
 
@@ -61,7 +62,7 @@ public struct EnergySamplingState: Sendable {
     public init() {}
     public mutating func reset() { previous.removeAll() }
     public mutating func sample(counters: [EnergyProcessCounter], totalCount: Int,
-                                sleepPreventers: [SleepPreventer]?, supported: Bool = true) -> PowerReading {
+                                sleepPreventers: [SleepPreventer]?, supported: Bool = true, detailsPending: Bool = false) -> PowerReading {
         let unique = Dictionary(counters.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let rates = supported ? unique.values.compactMap { counter -> EnergyProcessReading? in
             guard let prior = previous[counter.id], let watts = counter.watts(since: prior) else { return nil }
@@ -73,24 +74,27 @@ public struct EnergySamplingState: Sendable {
                             processes: Array(sorted.filter { $0.watts > 0 }.prefix(5)), measuredCount: rates.count,
                             readableCount: unique.count, totalCount: totalCount, sleepPreventers: sleepPreventers,
                             message: !supported ? L10n.text("이 Mac에서 프로세스 에너지 통계를 제공하지 않습니다.") :
-                                rates.isEmpty ? L10n.text("다음 에너지 측정을 기다리는 중") : nil)
+                                rates.isEmpty ? L10n.text("다음 에너지 측정을 기다리는 중") : nil, detailsPending: detailsPending)
     }
 }
 
 /// Public libproc counters, limited to processes this app is permitted to inspect.
 /// This is not Activity Monitor's relative Energy Impact score or whole-device wall power.
 struct EnergyCollector {
-    private var names: [EnergyProcessID: String] = [:]
     private var state = EnergySamplingState()
-    mutating func reset() { names.removeAll(); state.reset() }
-    mutating func collect() throws -> PowerReading {
+    mutating func reset() { state.reset() }
+    mutating func collect(includeDetails: Bool = true) throws -> PowerReading {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { state.reset(); throw CollectionError.system(L10n.text("프로세스 목록을 읽을 수 없습니다.")) }
         var pids = [Int32](repeating: 0, count: Int(count) + 128)
         let actual = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
         guard actual > 0, actual <= pids.count else { state.reset(); throw CollectionError.system(L10n.text("프로세스 목록을 읽을 수 없습니다.")) }
+        let uptime = ProcessInfo.processInfo.systemUptime
         var counters: [EnergyProcessCounter] = []
+        counters.reserveCapacity(Int(actual))
+        var totalCount = 0
         for pid in pids.prefix(Int(actual)) where pid > 0 {
+            totalCount += 1
             var info = rusage_info_v6()
             let result = withUnsafeMutablePointer(to: &info) { pointer in
                 // libproc's historical rusage_info_t typedef imports as a pointer-to-pointer;
@@ -99,21 +103,38 @@ struct EnergyCollector {
             }
             guard result == 0 else { continue }
             let id = EnergyProcessID(pid: pid, started: info.ri_proc_start_abstime)
-            if names[id] == nil { names[id] = Self.processName(pid) }
-            counters.append(EnergyProcessCounter(id: id, name: names[id]!, nanojoules: info.ri_energy_nj,
-                                                  uptime: ProcessInfo.processInfo.systemUptime))
+            // Defer proc_name/sysctl lookups until the top processes are selected.
+            counters.append(EnergyProcessCounter(id: id, name: "", nanojoules: info.ri_energy_nj, uptime: uptime))
         }
-        let ids = Set(counters.map(\.id)); names = names.filter { ids.contains($0.key) }
         // Intel/unsupported counters can return zero-filled fields. Do not present them as measured zero W.
         #if arch(arm64)
         let supported = counters.contains { $0.nanojoules > 0 }
         #else
         let supported = false
         #endif
-        return state.sample(counters: counters, totalCount: pids.prefix(Int(actual)).filter { $0 > 0 }.count,
-                            sleepPreventers: Self.sleepPreventers(processIDs: Dictionary(
-                                counters.map { ($0.id.pid, $0.id) }, uniquingKeysWith: { _, latest in latest })),
-                            supported: supported)
+        let reading = state.sample(counters: counters, totalCount: totalCount,
+                                   sleepPreventers: nil, supported: supported, detailsPending: true)
+        return includeDetails ? Self.enrich(reading) : reading
+    }
+
+    static func enrich(_ reading: PowerReading) -> PowerReading {
+        guard reading.detailsPending else { return reading }
+        let named = reading.processes.map { process in
+            let pid = process.id.pid
+            let name = startTime(of: pid) == process.id.started ? processName(pid) : "PID \(pid)"
+            return EnergyProcessReading(id: process.id, name: name, watts: process.watts)
+        }
+        return PowerReading(watts: reading.watts, processes: named, measuredCount: reading.measuredCount,
+                            readableCount: reading.readableCount, totalCount: reading.totalCount,
+                            sleepPreventers: sleepPreventers(), message: reading.message)
+    }
+
+    private static func startTime(of pid: Int32) -> UInt64? {
+        var info = rusage_info_v4()
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        return status == 0 ? info.ri_proc_start_abstime : nil
     }
     static func processName(_ pid: Int32) -> String {
         var bytes = [CChar](repeating: 0, count: 256)
@@ -133,15 +154,19 @@ struct EnergyCollector {
         return [kIOPMAssertionTypePreventUserIdleSystemSleep as String,
                 kIOPMAssertionTypePreventSystemSleep as String, "NoIdleSleepAssertion"].contains(type)
     }
-    private static func sleepPreventers(processIDs: [Int32: EnergyProcessID]) -> [SleepPreventer]? {
+    private static func sleepPreventers() -> [SleepPreventer]? {
         var values: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&values) == kIOReturnSuccess,
               let assertions = values?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
-        return assertions.compactMap { pid, entries in
+        return sleepPreventers(in: assertions)
+    }
+
+    static func sleepPreventers(in assertions: [NSNumber: [[String: Any]]]) -> [SleepPreventer] {
+        assertions.compactMap { pid, entries in
             guard entries.contains(where: { isSleepPreventingAssertion(type: $0[kIOPMAssertionTypeKey] as? String,
                 level: ($0[kIOPMAssertionLevelKey] as? NSNumber)?.intValue) }) else { return nil }
             return SleepPreventer(pid: pid.int32Value, name: processName(pid.int32Value),
-                                  started: processIDs[pid.int32Value]?.started)
+                                  started: startTime(of: pid.int32Value))
         }.sorted { $0.pid < $1.pid }
     }
 }

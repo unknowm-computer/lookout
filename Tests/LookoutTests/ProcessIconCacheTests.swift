@@ -42,3 +42,16 @@ import Testing
     #expect(ProcessIconCache.enclosingApplication(helper)?.path == "/Applications/Example.app")
     #expect(ProcessIconCache.enclosingApplication(URL(fileURLWithPath: "/usr/libexec/example")) == nil)
 }
+
+@Test @MainActor func processIconCacheReleasesBitmapsWhileKeepingURLMapping() throws {
+    let url = URL(fileURLWithPath: "/Applications/Example.app")
+    var lookups = 0, loads = 0
+    let source = NSImage(size: NSSize(width: 64, height: 64))
+    let cache = ProcessIconCache(appURL: { _ in lookups += 1; return url }, loadIcon: { _ in loads += 1; return source })
+    let id = EnergyProcessID(pid: 42, started: 100)
+    _ = try #require(cache.image(for: id))
+    #expect(lookups == 1 && loads == 1)
+    cache.releaseImages()
+    _ = try #require(cache.image(for: id))
+    #expect(lookups == 1 && loads == 2)
+}

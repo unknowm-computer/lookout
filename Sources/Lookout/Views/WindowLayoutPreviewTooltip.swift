@@ -91,6 +91,7 @@ struct WindowLayoutPreviewTooltip: NSViewRepresentable {
             if let tooltip {
                 tooltip.parent?.removeChildWindow(tooltip)
                 tooltip.orderOut(nil)
+                tooltip.contentView = nil
             }
             tooltip = nil
             displayedImage = nil

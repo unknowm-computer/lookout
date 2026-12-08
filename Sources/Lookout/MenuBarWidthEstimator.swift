@@ -33,15 +33,15 @@ import LookoutCore
             if settings.menuBarDisplayMode == .individual {
                 let units = settings.configuration.menuBarGrouping.units(metrics: metrics)
                 total = units.reduce(0) { sum, unit in
-                    let image = MenuBarRenderer.image(metrics: unit.metrics, readings: [:],
+                    let width = MenuBarRenderer.width(metrics: unit.metrics,
                         showAlertSlot: !alerts.isDisjoint(with: unit.metrics), compact: true,
                         grouping: settings.configuration.menuBarGrouping, values: settings.menuBarValues)
-                    return sum + image.size.width + measurement.padding
+                    return sum + width + measurement.padding
                 } + Double(max(0, count - 1)) * measurement.gap
             } else {
-                total = MenuBarRenderer.image(metrics: metrics, readings: [:],
+                total = MenuBarRenderer.width(metrics: metrics,
                     showAlertSlot: !alerts.isDisjoint(with: settings.configuration.enabled),
-                    grouping: settings.configuration.menuBarGrouping, values: settings.menuBarValues).size.width
+                    grouping: settings.configuration.menuBarGrouping, values: settings.menuBarValues)
                     + measurement.padding
             }
             defer { previousWidth = total }

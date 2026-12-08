@@ -17,7 +17,7 @@ struct MetricChart: View {
     var body: some View {
         let bound = upperBound
         HStack(spacing: 5) {
-            Canvas(rendersAsynchronously: true) { context, size in
+            Canvas { context, size in
                 var grid = Path()
                 for fraction in [0.0, 0.5, 1.0] {
                     let y = max(0.5, min(size.height - 0.5, size.height * fraction))
@@ -59,20 +59,24 @@ struct MetricChart: View {
     private func drawSeries(context: inout GraphicsContext, size: CGSize, upper: Double,
                             secondary: Bool, color: Color, fill: Bool) {
         let start = end.addingTimeInterval(-300)
-        let segments = Dictionary(grouping: history.filter { $0.date >= start && $0.date <= end }, by: \.segment)
-        for segment in segments.values {
-            var coordinates: [CGPoint] = []
-            for point in segment {
-                guard let value = secondary ? point.secondary : point.primary, value.isFinite else {
-                    drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
-                    coordinates.removeAll(keepingCapacity: true)
-                    continue
-                }
-                coordinates.append(CGPoint(x: point.date.timeIntervalSince(start) / 300 * size.width,
-                                           y: size.height * (1 - min(upper, max(0, value)) / upper)))
+        var coordinates: [CGPoint] = []
+        var activeSegment: Int?
+        for point in history {
+            guard point.date >= start && point.date <= end else { continue }
+            if activeSegment != point.segment {
+                drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
+                coordinates.removeAll(keepingCapacity: true)
+                activeSegment = point.segment
             }
-            drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
+            guard let value = secondary ? point.secondary : point.primary, value.isFinite else {
+                drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
+                coordinates.removeAll(keepingCapacity: true)
+                continue
+            }
+            coordinates.append(CGPoint(x: point.date.timeIntervalSince(start) / 300 * size.width,
+                                       y: size.height * (1 - min(upper, max(0, value)) / upper)))
         }
+        drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
     }
     private func drawPath(context: inout GraphicsContext, size: CGSize, coordinates: [CGPoint], color: Color, fill: Bool) {
         guard let first = coordinates.first, let last = coordinates.last else { return }

@@ -2,6 +2,12 @@ import AppKit
 import Combine
 import LookoutCore
 
+/// Narrow observable slice for SettingsView so periodic metric sampling never re-renders settings.
+@MainActor final class SettingsMonitorState: ObservableObject {
+    @Published fileprivate(set) var interfaces: [String] = []
+    @Published fileprivate(set) var coolingCanControl = false
+}
+
 @MainActor final class MonitoringCoordinator: ObservableObject {
     @Published private(set) var readings: [Metric: MetricReading] = [:]
     @Published private(set) var histories: [Metric: HistoryBuffer] = [:]
@@ -9,6 +15,7 @@ import LookoutCore
     @Published private(set) var lastUpdate = Date()
     @Published private(set) var activeAlerts: [AlertEvent] = []
     let settings: SettingsStore
+    let settingsState = SettingsMonitorState()
     let processDetails: ProcessDetailsStore
     let notifications = NotificationService()
     let coolingControl = CoolingControlService()
@@ -17,8 +24,11 @@ import LookoutCore
     private var alertEngine: AlertEngine
     private var savedAlertIDs: Set<UUID>
     private var task: Task<Void, Never>?
+    private var energyEnrichTask: Task<Void, Never>?
     private var generation: Int = 0
     private var sleeping = false
+    private var detailPanels: [UUID: [Metric]] = [:]
+    private var needsEnergyDetails: Bool { detailPanels.values.contains { $0.contains(.power) } }
     private var subscriptions: Set<AnyCancellable> = []
     private var previousConfig: MonitorConfiguration
 
@@ -62,6 +72,9 @@ import LookoutCore
         for metric in Metric.allCases where !config.enabled.contains(metric) {
             readings.removeValue(forKey: metric); histories.removeValue(forKey: metric)
         }
+        if !config.enabled.contains(.cooling), settingsState.coolingCanControl {
+            settingsState.coolingCanControl = false
+        }
         if config.interface != previousConfig.interface {
             readings.removeValue(forKey: .network)
             histories.removeValue(forKey: .network)
@@ -74,24 +87,56 @@ import LookoutCore
         publishAlerts()
         restart(configuration: config, reset: enabledChanged)
     }
+    func setDetailPanelMetrics(_ metrics: [Metric]?, owner: UUID) {
+        let hadPanels = !detailPanels.isEmpty
+        let hadEnergy = needsEnergyDetails
+        detailPanels[owner] = metrics
+        if hadPanels && detailPanels.isEmpty { ProcessIconCache.shared.releaseImages() }
+        guard hadEnergy != needsEnergyDetails else { return }
+
+        energyEnrichTask?.cancel()
+        energyEnrichTask = nil
+        guard needsEnergyDetails, let reading = readings[.power],
+              case .power(let power) = reading.value, power.detailsPending else { return }
+        let token = generation
+        energyEnrichTask = Task { [weak self, sampler] in
+            let enriched = await sampler.enrichEnergyDetails(reading)
+            guard !Task.isCancelled, let self, self.generation == token,
+                  self.readings[.power]?.date == reading.date else { return }
+            self.readings[.power] = enriched
+        }
+    }
     private func restart(configuration: MonitorConfiguration? = nil, reset: Bool = false) {
-        task?.cancel(); generation += 1
+        task?.cancel(); energyEnrichTask?.cancel(); energyEnrichTask = nil; generation += 1
         let config = configuration ?? settings.configuration, token = generation
         guard !sleeping else { return }
         task = Task { [weak self, sampler] in
             if reset { await sampler.reset() }
             // collect with an empty configuration still resets disabled collectors without reading APIs.
             while !Task.isCancelled {
-                let results = await sampler.collect(config)
+                var results = await sampler.collect(config, includeEnergyDetails: false)
                 guard !Task.isCancelled, let self, self.generation == token else { return }
+                // Demand can change while collect is suspended. Enrich this sample before publishing it.
+                if self.needsEnergyDetails, let i = results.firstIndex(where: { $0.metric == .power }) {
+                    results[i] = await sampler.enrichEnergyDetails(results[i])
+                    guard !Task.isCancelled, self.generation == token else { return }
+                }
+                var nextReadings = self.readings
+                var nextHistories = self.histories
                 for reading in results {
-                    self.readings[reading.metric] = reading
+                    nextReadings[reading.metric] = reading
                     if reading.metric != .ssd {
-                        self.histories[reading.metric, default: HistoryBuffer()].append(reading, interval: config.interval)
+                        nextHistories[reading.metric, default: HistoryBuffer()].append(reading, interval: config.interval)
                     }
                 }
+                self.readings = nextReadings
+                self.histories = nextHistories
                 let cooling = results.first { $0.metric == .cooling }.flatMap { reading -> CoolingReading? in
                     if case .cooling(let value) = reading.value { return value }; return nil
+                }
+                let canControl = cooling?.canControl == true
+                if self.settingsState.coolingCanControl != canControl {
+                    self.settingsState.coolingCanControl = canControl
                 }
                 self.coolingControl.pulse(reading: cooling, enabled: config.enabled.contains(.cooling))
                 self.alertEngine.evaluate(results, configuration: self.settings.alerts, monitored: config.enabled,
@@ -107,17 +152,23 @@ import LookoutCore
     private func sleep() {
         processDetails.suspend()
         coolingControl.stop()
-        sleeping = true; task?.cancel(); generation += 1
+        sleeping = true; task?.cancel(); energyEnrichTask?.cancel(); energyEnrichTask = nil; generation += 1
         alertEngine.breakContinuity()
         publishAlerts()
-        for metric in histories.keys { histories[metric]?.breakContinuity() }
+        var updated = histories
+        for metric in updated.keys { updated[metric]?.breakContinuity() }
+        histories = updated
     }
     private func wake() {
         coolingControl.prepareToResume()
         if settings.capabilities.supports(.cooling) { coolingControl.refresh() }
         processDetails.resume()
         sleeping = false; readings.removeAll()
-        for metric in histories.keys { histories[metric]?.prune(at: Date()) }
+        if settingsState.coolingCanControl { settingsState.coolingCanControl = false }
+        var updated = histories
+        let now = Date()
+        for metric in updated.keys { updated[metric]?.prune(at: now) }
+        histories = updated
         restart(reset: true)
     }
     private func publishAlerts(sound: Bool? = nil) {
@@ -131,13 +182,14 @@ import LookoutCore
         Task {
             let names = await Task.detached(priority: .utility) { (try? SystemMetrics.interfaces().map(\.name)) ?? [] }.value
             interfaces = names
+            if settingsState.interfaces != names { settingsState.interfaces = names }
         }
     }
     func stop() {
         windowLayout.stop()
         coolingControl.stop()
         processDetails.stop()
-        task?.cancel(); generation += 1
+        task?.cancel(); energyEnrichTask?.cancel(); energyEnrichTask = nil; generation += 1
         notifications.synchronize(active: activeAlerts, sound: settings.alerts.sound, eligible: [])
     }
 }

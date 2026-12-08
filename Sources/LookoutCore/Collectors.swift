@@ -96,7 +96,11 @@ public enum SystemMetrics {
     }
 
     public static func primaryInterface() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "Lookout" as CFString, nil, nil) else { return nil }
+        primaryInterface(using: nil)
+    }
+
+    static func primaryInterface(using store: SCDynamicStore?) -> String? {
+        guard let store = store ?? SCDynamicStoreCreate(nil, "Lookout" as CFString, nil, nil) else { return nil }
         for family in ["IPv4", "IPv6"] {
             if let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/\(family)" as CFString) as? [String: Any],
                let name = value["PrimaryInterface"] as? String { return name }
@@ -106,20 +110,26 @@ public enum SystemMetrics {
 
     /// NET_RT_IFLIST2 exposes 64-bit byte counters; getifaddrs' if_data counters can wrap at 4 GiB.
     public static func interfaces() throws -> [NetworkCounter] {
+        var buffer = Data()
+        return try interfaces(buffer: &buffer)
+    }
+
+    static func interfaces(buffer: inout Data) throws -> [NetworkCounter] {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
         var size = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0 else { throw CollectionError.system(L10n.text("네트워크 통계를 읽을 수 없습니다.")) }
-        var data = Data(count: size)
-        let result = data.withUnsafeMutableBytes { sysctl(&mib, UInt32(mib.count), $0.baseAddress, &size, nil, 0) }
+        if buffer.count < size { buffer.count = size }
+        var actualSize = size
+        let result = buffer.withUnsafeMutableBytes { sysctl(&mib, UInt32(mib.count), $0.baseAddress, &actualSize, nil, 0) }
         guard result == 0 else { throw CollectionError.system(L10n.text("네트워크 통계를 읽을 수 없습니다.")) }
         let uptime = ProcessInfo.processInfo.systemUptime
-        return data.withUnsafeBytes { buffer in
+        return buffer.withUnsafeBytes { rawBuffer in
             var result: [NetworkCounter] = [], offset = 0
-            while offset + MemoryLayout<if_msghdr>.size <= size {
-                let pointer = buffer.baseAddress!.advanced(by: offset)
+            while offset + MemoryLayout<if_msghdr>.size <= actualSize {
+                let pointer = rawBuffer.baseAddress!.advanced(by: offset)
                 let header = pointer.loadUnaligned(as: if_msghdr.self)
                 let length = Int(header.ifm_msglen)
-                guard length > 0, offset + length <= size else { break }
+                guard length > 0, offset + length <= actualSize else { break }
                 if header.ifm_type == RTM_IFINFO2, length >= MemoryLayout<if_msghdr2>.size {
                     let info = pointer.loadUnaligned(as: if_msghdr2.self)
                     if info.ifm_flags & IFF_UP != 0, info.ifm_flags & IFF_LOOPBACK == 0 {
@@ -144,6 +154,10 @@ public actor MetricSampler {
     private var energyCollector = EnergyCollector()
     private let coolingCollector: any CoolingSampling
     private var diskState = DiskSamplingState()
+    private let diskDriverCache = DiskDriverCache()
+    private let gpuServiceCache = GPUServiceCache()
+    private var dynamicStore: SCDynamicStore?
+    private var networkBuffer = Data()
     private var previousCPU: CPUTicks?
     private var previousNetwork: NetworkCounter?
     private var configuration = MonitorConfiguration(enabled: [])
@@ -155,64 +169,92 @@ public actor MetricSampler {
     init(capabilities: MonitoringCapabilities, coolingCollector: sending any CoolingSampling) {
         self.capabilities = capabilities; self.coolingCollector = coolingCollector
     }
-    public func reset() { previousCPU = nil; previousNetwork = nil; diskState.reset(); energyCollector.reset(); coolingCollector.reset() }
+    public func reset() {
+        previousCPU = nil; previousNetwork = nil; diskState.reset(); diskDriverCache.reset()
+        gpuServiceCache.reset(); dynamicStore = nil; networkBuffer.removeAll()
+        energyCollector.reset(); coolingCollector.reset()
+    }
     public func invocationCounts() -> [Metric: Int] { counts }
-    public func collect(_ config: MonitorConfiguration, date: Date = Date()) -> [MetricReading] {
-        let config = capabilities.applying(to: config)
-        if !config.enabled.contains(.cpu) { previousCPU = nil }
-        if !config.enabled.contains(.network) || config.interface != configuration.interface { previousNetwork = nil }
-        if !config.needsStorageCapacity && !config.enabled.contains(.disk) { diskState.reset() }
-        if !config.enabled.contains(.power) { energyCollector.reset() }
-        if !config.enabled.contains(.cooling) { coolingCollector.reset() }
-        configuration = config
-        // SSD capacity and disk I/O have independent demand and polling intervals.
-        let disk = !config.needsStorageCapacity && !config.enabled.contains(.disk) ? nil :
-            diskState.sample(uptime: ProcessInfo.processInfo.systemUptime, date: date,
-                             readCapacity: { try SystemMetrics.disk() }, readCounters: { try SystemMetrics.diskCounters(basis: config.diskRateBasis) },
-                             collectActivity: config.enabled.contains(.disk), collectCapacity: config.needsStorageCapacity,
-                             capacityInterval: config.storageInterval, basis: config.diskRateBasis)
-        return config.visible.map { metric in
-            counts[metric, default: 0] += 1
-            do {
-                switch metric {
-                case .cooling:
-                    do { return MetricReading(metric: metric, date: date,
-                        value: .cooling(try coolingCollector.sample(uptime: ProcessInfo.processInfo.systemUptime, force: false))) }
-                    catch { return MetricReading(metric: metric, date: date, value: nil, message: L10n.text("온도와 팬 정보를 읽을 수 없습니다.")) }
-                case .cpu:
-                    let current = try SystemMetrics.cpu()
-                    let value = previousCPU.flatMap { current.usage(since: $0) }
-                    previousCPU = current
-                    return MetricReading(metric: metric, date: date, value: value.map(ReadingValue.cpu),
-                                         message: value == nil ? L10n.text("다음 측정을 기다리는 중") : nil)
-                case .memory:
-                    return MetricReading(metric: metric, date: date, value: .memory(try SystemMetrics.memory()))
-                case .ssd:
-                    return MetricReading(metric: metric, date: date, value: disk?.capacity.map(ReadingValue.storage),
-                                         message: disk?.capacityMessage)
-                case .disk:
-                    return MetricReading(metric: metric, date: date, value: disk.map(ReadingValue.disk))
-                case .power:
-                    return MetricReading(metric: metric, date: date, value: .power(try energyCollector.collect()))
-                case .gpu:
-                    return MetricReading(metric: metric, date: date, value: .gpu(try SystemMetrics.gpu()))
-                case .network:
-                    let interfaces = try SystemMetrics.interfaces()
-                    let name = config.interface ?? SystemMetrics.primaryInterface()
-                    guard let counter = interfaces.first(where: { $0.name == name }) else {
-                        previousNetwork = nil
-                        return MetricReading(metric: metric, date: date, value: nil,
-                                             message: config.interface == nil ? L10n.text("네트워크 연결 없음") : L10n.text("선택한 인터페이스를 사용할 수 없습니다"))
+    public func enrichEnergyDetails(_ reading: MetricReading) -> MetricReading {
+        guard reading.metric == .power, case .power(let power) = reading.value else { return reading }
+        return autoreleasepool {
+            MetricReading(metric: .power, date: reading.date,
+                          value: .power(EnergyCollector.enrich(power)), message: reading.message)
+        }
+    }
+    public func collect(_ config: MonitorConfiguration, date: Date = Date(),
+                        includeEnergyDetails: Bool = true) -> [MetricReading] {
+        autoreleasepool {
+            let config = capabilities.applying(to: config)
+            if !config.enabled.contains(.cpu) { previousCPU = nil }
+            if !config.enabled.contains(.network) {
+                previousNetwork = nil; dynamicStore = nil; networkBuffer.removeAll()
+            } else if config.interface != configuration.interface {
+                previousNetwork = nil
+                if config.interface != nil { dynamicStore = nil }
+            }
+            if !config.needsStorageCapacity && !config.enabled.contains(.disk) { diskState.reset() }
+            if !config.enabled.contains(.disk) { diskDriverCache.reset() }
+            if !config.enabled.contains(.gpu) { gpuServiceCache.reset() }
+            if !config.enabled.contains(.power) { energyCollector.reset() }
+            if !config.enabled.contains(.cooling) { coolingCollector.reset() }
+            configuration = config
+            // SSD capacity and disk I/O have independent demand and polling intervals.
+            let disk = !config.needsStorageCapacity && !config.enabled.contains(.disk) ? nil :
+                diskState.sample(uptime: ProcessInfo.processInfo.systemUptime, date: date,
+                                 readCapacity: { try SystemMetrics.disk() },
+                                 readCounters: { try diskDriverCache.counters(basis: config.diskRateBasis) },
+                                 collectActivity: config.enabled.contains(.disk), collectCapacity: config.needsStorageCapacity,
+                                 capacityInterval: config.storageInterval, basis: config.diskRateBasis)
+            return config.visible.map { metric in
+                counts[metric, default: 0] += 1
+                do {
+                    switch metric {
+                    case .cooling:
+                        do { return MetricReading(metric: metric, date: date,
+                            value: .cooling(try coolingCollector.sample(uptime: ProcessInfo.processInfo.systemUptime, force: false))) }
+                        catch { return MetricReading(metric: metric, date: date, value: nil, message: L10n.text("온도와 팬 정보를 읽을 수 없습니다.")) }
+                    case .cpu:
+                        let current = try SystemMetrics.cpu()
+                        let value = previousCPU.flatMap { current.usage(since: $0) }
+                        previousCPU = current
+                        return MetricReading(metric: metric, date: date, value: value.map(ReadingValue.cpu),
+                                             message: value == nil ? L10n.text("다음 측정을 기다리는 중") : nil)
+                    case .memory:
+                        return MetricReading(metric: metric, date: date, value: .memory(try SystemMetrics.memory()))
+                    case .ssd:
+                        return MetricReading(metric: metric, date: date, value: disk?.capacity.map(ReadingValue.storage),
+                                             message: disk?.capacityMessage)
+                    case .disk:
+                        return MetricReading(metric: metric, date: date, value: disk.map(ReadingValue.disk))
+                    case .power:
+                        return MetricReading(metric: metric, date: date, value: .power(try energyCollector.collect(includeDetails: includeEnergyDetails)))
+                    case .gpu:
+                        return MetricReading(metric: metric, date: date, value: .gpu(try gpuServiceCache.sample()))
+                    case .network:
+                        let interfaces = try SystemMetrics.interfaces(buffer: &networkBuffer)
+                        let name: String?
+                        if let selected = config.interface {
+                            name = selected
+                        } else {
+                            if dynamicStore == nil { dynamicStore = SCDynamicStoreCreate(nil, "Lookout" as CFString, nil, nil) }
+                            name = SystemMetrics.primaryInterface(using: dynamicStore)
+                        }
+                        guard let counter = interfaces.first(where: { $0.name == name }) else {
+                            previousNetwork = nil
+                            return MetricReading(metric: metric, date: date, value: nil,
+                                                 message: config.interface == nil ? L10n.text("네트워크 연결 없음") : L10n.text("선택한 인터페이스를 사용할 수 없습니다"))
+                        }
+                        let value = previousNetwork.flatMap { counter.rate(since: $0, basis: config.networkRateBasis) }
+                        previousNetwork = counter
+                        return MetricReading(metric: metric, date: date, value: value.map(ReadingValue.network),
+                                             message: value == nil ? L10n.text("\(counter.name) · 다음 측정을 기다리는 중") : nil)
                     }
-                    let value = previousNetwork.flatMap { counter.rate(since: $0, basis: config.networkRateBasis) }
-                    previousNetwork = counter
-                    return MetricReading(metric: metric, date: date, value: value.map(ReadingValue.network),
-                                         message: value == nil ? L10n.text("\(counter.name) · 다음 측정을 기다리는 중") : nil)
+                } catch {
+                    if metric == .cpu { previousCPU = nil }
+                    if metric == .network { previousNetwork = nil }
+                    return MetricReading(metric: metric, date: date, value: nil, message: error.localizedDescription)
                 }
-            } catch {
-                if metric == .cpu { previousCPU = nil }
-                if metric == .network { previousNetwork = nil }
-                return MetricReading(metric: metric, date: date, value: nil, message: error.localizedDescription)
             }
         }
     }

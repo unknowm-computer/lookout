@@ -11,6 +11,7 @@ import Sparkle
     let configuration: UpdateConfiguration?
     let version: String
     private var controller: SPUStandardUpdaterController?
+    private var deferredStartTask: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
     private var waitingForResult = false
     init(bundle: Bundle = .main) {
@@ -25,8 +26,21 @@ import Sparkle
         super.init()
         if let issue { status = issue }
     }
+    /// Avoid initializing Sparkle at launch when automatic checks are explicitly disabled,
+    /// and otherwise defer initialization so startup stays lightweight.
+    func scheduleStartIfNeeded(delay: Duration = .seconds(15)) {
+        guard configuration != nil, controller == nil, deferredStartTask == nil else { return }
+        if UserDefaults.standard.object(forKey: "SUEnableAutomaticChecks") as? Bool == false { return }
+        deferredStartTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            self?.deferredStartTask = nil
+            self?.start()
+        }
+    }
     /// Defer until SwiftUI has finished launching; CLI probes never start the updater.
     func start() {
+        deferredStartTask?.cancel()
+        deferredStartTask = nil
         guard configuration != nil, controller == nil else { return }
         let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
         self.controller = controller

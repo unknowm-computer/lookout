@@ -12,6 +12,7 @@ struct ProcessListDisclosure: View {
     private var list: ProcessListReading? {
         if metric == .power {
             guard case .power(let energy) = reading?.value else { return ProcessListReading(message: reading?.message ?? L10n.text("측정을 시작하는 중")) }
+            if energy.detailsPending { return nil }
             return ProcessListReading(processes: energy.processes.map {
                 ProcessUsage(id: $0.id, name: $0.name, primary: $0.watts)
             }, message: energy.message)

@@ -179,7 +179,7 @@ private struct PreviewPanelContent: View {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         AppServices.shared.menuBar.start()
-        AppServices.shared.updates.start()
+        AppServices.shared.updates.scheduleStartIfNeeded()
         if CommandLine.arguments.contains("--settings") { AppServices.shared.menuBar.showSettings() }
         if CommandLine.arguments.contains("--panel") { NSApp.activate(ignoringOtherApps: true) }
     }

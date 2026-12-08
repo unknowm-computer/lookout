@@ -77,7 +77,9 @@ struct ProcessResourceCollector {
         var pids = [Int32](repeating: 0, count: Int(count) + 128)
         let actual = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
         guard actual > 0, actual <= pids.count else { throw CollectionError.system(L10n.text("프로세스 목록을 읽을 수 없습니다.")) }
+        let uptime = ProcessInfo.processInfo.systemUptime
         var counters: [ProcessResourceCounter] = []
+        counters.reserveCapacity(Int(actual))
         for pid in pids.prefix(Int(actual)) where pid > 0 {
             var info = rusage_info_v4()
             let status = withUnsafeMutablePointer(to: &info) { pointer in
@@ -88,7 +90,7 @@ struct ProcessResourceCollector {
             if names[id] == nil { names[id] = EnergyCollector.processName(pid) }
             counters.append(ProcessResourceCounter(id: id, name: names[id]!, userTime: info.ri_user_time,
                 systemTime: info.ri_system_time, memory: info.ri_phys_footprint, read: info.ri_diskio_bytesread,
-                write: info.ri_diskio_byteswritten, uptime: ProcessInfo.processInfo.systemUptime))
+                write: info.ri_diskio_byteswritten, uptime: uptime))
         }
         let ids = Set(counters.map(\.id)); names = names.filter { ids.contains($0.key) }
         return counters
@@ -110,17 +112,19 @@ public actor ProcessDetailSampler {
         guard !metrics.isEmpty else { reset(); return [:] }
         var result: [Metric: ProcessListReading] = [:]
         if !metrics.intersection([.cpu, .memory, .disk, .gpu]).isEmpty {
-            do {
-                let counters = try resources.collect()
-                result = state.sample(counters, metrics: metrics)
-                if metrics.contains(.gpu) {
-                    do { result[.gpu] = try gpu.collect(processes: counters) }
-                    catch { gpu.reset(); result[.gpu] = ProcessListReading(message: error.localizedDescription) }
-                } else { gpu.reset() }
-            } catch {
-                state.reset(); gpu.reset()
-                for metric in metrics.intersection([.cpu, .memory, .disk, .gpu]) {
-                    result[metric] = ProcessListReading(message: error.localizedDescription)
+            autoreleasepool {
+                do {
+                    let counters = try resources.collect()
+                    result = state.sample(counters, metrics: metrics)
+                    if metrics.contains(.gpu) {
+                        do { result[.gpu] = try gpu.collect(processes: counters) }
+                        catch { gpu.reset(); result[.gpu] = ProcessListReading(message: error.localizedDescription) }
+                    } else { gpu.reset() }
+                } catch {
+                    state.reset(); gpu.reset()
+                    for metric in metrics.intersection([.cpu, .memory, .disk, .gpu]) {
+                        result[metric] = ProcessListReading(message: error.localizedDescription)
+                    }
                 }
             }
         } else { resources.reset(); state.reset(); gpu.reset() }

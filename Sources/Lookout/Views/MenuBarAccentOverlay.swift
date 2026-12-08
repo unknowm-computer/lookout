@@ -15,13 +15,8 @@ import LookoutCore
     static func paint(presentation: MenuBarRenderer.Presentation, pressure: MemoryPressure?, storageMode: CapacityMenuBarValue) {
         for value in presentation.highlightedValues { MenuBarRenderer.draw(value, color: value.color) }
         for symbol in presentation.coloredSymbols {
-            let colored = NSImage(size: symbol.image.size)
-            colored.lockFocus()
-            symbol.image.draw(at: .zero, from: .zero, operation: .sourceOver, fraction: 1)
-            symbol.color.setFill()
-            NSRect(origin: .zero, size: colored.size).fill(using: .sourceIn)
-            colored.unlockFocus()
-            colored.draw(in: symbol.frame)
+            let tinted = symbol.image.withSymbolConfiguration(.init(paletteColors: [symbol.color])) ?? symbol.image
+            tinted.draw(in: symbol.frame, from: .zero, operation: .sourceOver, fraction: 1)
         }
         if let frame = presentation.pressureFrame {
             let color: NSColor

@@ -3,13 +3,22 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var monitor: MonitoringCoordinator
+    let monitor: MonitoringCoordinator
+    @ObservedObject private var monitorState: SettingsMonitorState
     @ObservedObject var updates: UpdateService
     @ObservedObject var menuBar: MenuBarController
     @State private var showingUpdates = false
     @State private var showingLanguageRestart = false
     @State private var restarting = false
     @State private var restartError: String?
+
+    init(settings: SettingsStore, monitor: MonitoringCoordinator, updates: UpdateService, menuBar: MenuBarController) {
+        self.settings = settings
+        self.monitor = monitor
+        _monitorState = ObservedObject(wrappedValue: monitor.settingsState)
+        self.updates = updates
+        self.menuBar = menuBar
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
@@ -100,7 +109,7 @@ struct SettingsView: View {
                                   },
                                   footer: { metric in
                                       if metric == .cooling && settings.configuration.enabled.contains(.cooling) {
-                                          CoolingAccessView(canControl: coolingReading?.canControl == true)
+                                          CoolingAccessView(canControl: monitorState.coolingCanControl)
                                               .padding(.horizontal, 11)
                                       }
                                   },
@@ -191,7 +200,7 @@ struct SettingsView: View {
     private func fanSettings(pickerWidth: CGFloat) -> some View {
         HStack(spacing: 8) {
             Text(L10n.text("팬 설정")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
-            CoolingModePicker(canControl: coolingReading?.canControl == true)
+            CoolingModePicker(canControl: monitorState.coolingCanControl)
                 .labelsHidden().frame(width: pickerWidth)
                 .disabled(!settings.configuration.enabled.contains(.cooling))
         }
@@ -236,11 +245,8 @@ struct SettingsView: View {
         }
     }
 
-    private var coolingReading: CoolingReading? {
-        if case .cooling(let value) = monitor.readings[.cooling]?.value { return value }; return nil
-    }
     private var availableInterfaces: [String] {
-        var names = monitor.interfaces
+        var names = monitorState.interfaces
         if let selected = settings.configuration.interface, !names.contains(selected) { names.append(selected) }
         return names.sorted()
     }

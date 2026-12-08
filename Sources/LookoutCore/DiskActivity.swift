@@ -89,21 +89,46 @@ public struct DiskSamplingState: Sendable {
     }
 }
 
-extension SystemMetrics {
-    static var startupDataPath: String {
-        FileManager.default.fileExists(atPath: "/System/Volumes/Data") ? "/System/Volumes/Data" : "/"
+/// Holds resolved IOBlockStorageDriver handles for the startup disk so periodic sampling avoids
+/// re-walking the IOKit parent registry on every tick. Confined to MetricSampler's actor.
+final class DiskDriverCache {
+    private var drivers: [(id: UInt64, service: io_service_t)] = []
+    deinit { reset() }
+
+    func reset() {
+        for entry in drivers { IOObjectRelease(entry.service) }
+        drivers.removeAll()
     }
-    /// Walk the mounted Data volume's service ancestors. Count each backing driver once;
-    /// do not sum APFS volumes, unrelated external devices, or mounted disk images.
-    public static func diskCounters(basis: ActivityRateBasis = .data) throws -> DiskCounter {
+
+    func counters(basis: ActivityRateBasis = .data) throws -> DiskCounter {
+        if !drivers.isEmpty, let cached = try? readCachedDrivers(basis: basis) {
+            return cached
+        }
+        reset()
+        try resolveDrivers()
+        do {
+            return try readCachedDrivers(basis: basis)
+        } catch {
+            reset()
+            throw error
+        }
+    }
+
+    private func resolveDrivers() throws {
         var fs = statfs()
-        guard statfs(startupDataPath, &fs) == 0 else { throw CollectionError.system(L10n.text("시작 디스크 장치를 찾을 수 없습니다.")) }
+        guard statfs(SystemMetrics.startupDataPath, &fs) == 0 else {
+            throw CollectionError.system(L10n.text("시작 디스크 장치를 찾을 수 없습니다."))
+        }
         let device = withUnsafePointer(to: &fs.f_mntfromname) { pointer in
             pointer.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) { String(cString: $0) }
         }
-        guard device.hasPrefix("/dev/") else { throw CollectionError.system(L10n.text("시작 디스크 I/O를 지원하지 않습니다.")) }
+        guard device.hasPrefix("/dev/") else {
+            throw CollectionError.system(L10n.text("시작 디스크 I/O를 지원하지 않습니다."))
+        }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, String(device.dropFirst(5))))
-        guard service != 0 else { throw CollectionError.system(L10n.text("시작 디스크 I/O 장치를 찾을 수 없습니다.")) }
+        guard service != 0 else {
+            throw CollectionError.system(L10n.text("시작 디스크 I/O 장치를 찾을 수 없습니다."))
+        }
         defer { IOObjectRelease(service) }
         var iterator: io_iterator_t = 0
         guard IORegistryEntryCreateIterator(service, kIOServicePlane,
@@ -111,13 +136,35 @@ extension SystemMetrics {
             throw CollectionError.system(L10n.text("시작 디스크 I/O 통계를 읽을 수 없습니다."))
         }
         defer { IOObjectRelease(iterator) }
-        var counters: [UInt64: DiskDeviceCounter] = [:]
+        var resolved: [UInt64: io_service_t] = [:]
         while case let parent = IOIteratorNext(iterator), parent != 0 {
-            defer { IOObjectRelease(parent) }
-            guard IOObjectConformsTo(parent, "IOBlockStorageDriver") != 0 else { continue }
+            guard IOObjectConformsTo(parent, "IOBlockStorageDriver") != 0 else {
+                IOObjectRelease(parent)
+                continue
+            }
             var id: UInt64 = 0
-            guard IORegistryEntryGetRegistryEntryID(parent, &id) == KERN_SUCCESS,
-                  let stats = IORegistryEntryCreateCFProperty(parent, "Statistics" as CFString, nil, 0)?.takeRetainedValue() as? [String: Any],
+            guard IORegistryEntryGetRegistryEntryID(parent, &id) == KERN_SUCCESS else {
+                IOObjectRelease(parent)
+                continue
+            }
+            if resolved[id] == nil {
+                resolved[id] = parent
+            } else {
+                IOObjectRelease(parent)
+            }
+        }
+        guard IOIteratorIsValid(iterator) != 0, !resolved.isEmpty else {
+            for handle in resolved.values { IOObjectRelease(handle) }
+            throw CollectionError.system(L10n.text("이 Mac에서 시작 디스크 I/O 통계를 제공하지 않습니다."))
+        }
+        drivers = resolved.sorted { $0.key < $1.key }.map { (id: $0.key, service: $0.value) }
+    }
+
+    private func readCachedDrivers(basis: ActivityRateBasis) throws -> DiskCounter {
+        var devices: [DiskDeviceCounter] = []
+        devices.reserveCapacity(drivers.count)
+        for entry in drivers {
+            guard let stats = IORegistryEntryCreateCFProperty(entry.service, "Statistics" as CFString, nil, 0)?.takeRetainedValue() as? [String: Any],
                   let read = stats["Bytes (Read)"] as? NSNumber, let write = stats["Bytes (Write)"] as? NSNumber,
                   read.doubleValue >= 0, write.doubleValue >= 0 else {
                 throw CollectionError.system(L10n.text("시작 디스크 I/O 통계가 제공되지 않습니다."))
@@ -129,10 +176,19 @@ extension SystemMetrics {
                     throw CollectionError.system(L10n.text("이 Mac에서 디스크 IO 횟수를 제공하지 않습니다."))
                 }
             }
-            counters[id] = DiskDeviceCounter(id: id, read: read.uint64Value, write: write.uint64Value,
-                                            readOperations: reads?.uint64Value, writeOperations: writes?.uint64Value)
+            devices.append(DiskDeviceCounter(id: entry.id, read: read.uint64Value, write: write.uint64Value,
+                                             readOperations: reads?.uint64Value, writeOperations: writes?.uint64Value))
         }
-        guard IOIteratorIsValid(iterator) != 0, !counters.isEmpty else { throw CollectionError.system(L10n.text("이 Mac에서 시작 디스크 I/O 통계를 제공하지 않습니다.")) }
-        return DiskCounter(devices: counters.values.sorted { $0.id < $1.id }, uptime: ProcessInfo.processInfo.systemUptime)
+        return DiskCounter(devices: devices, uptime: ProcessInfo.processInfo.systemUptime)
+    }
+}
+
+extension SystemMetrics {
+    static let startupDataPath: String = FileManager.default.fileExists(atPath: "/System/Volumes/Data") ? "/System/Volumes/Data" : "/"
+    /// Walk the mounted Data volume's service ancestors. Count each backing driver once;
+    /// do not sum APFS volumes, unrelated external devices, or mounted disk images.
+    public static func diskCounters(basis: ActivityRateBasis = .data) throws -> DiskCounter {
+        let cache = DiskDriverCache()
+        return try cache.counters(basis: basis)
     }
 }

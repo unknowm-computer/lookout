@@ -109,7 +109,7 @@ struct HistoryBarChart: View {
     var body: some View {
         let bound = upper, bars = ChartData.bars(history: history, end: end)
         HStack(spacing: 5) {
-            Canvas(rendersAsynchronously: true) { context, size in
+            Canvas { context, size in
                 let network = (metric == .network || metric == .disk)
                 let center = network ? size.height / 2 : size.height
                 var grid = Path()
@@ -171,7 +171,7 @@ private struct PercentGauge: View {
     private var gaugeContent: some View {
         GeometryReader { geometry in
             ZStack(alignment: .bottom) {
-                Canvas(rendersAsynchronously: true) { context, size in
+                Canvas { context, size in
                     let gauge = UsageGaugeGeometry(size: size)
                     let center = gauge.center, radius = gauge.radius
                     var track = Path()
@@ -268,7 +268,7 @@ private struct CurrentMetricBar: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Canvas(rendersAsynchronously: true) { context, size in
+            Canvas { context, size in
                 let shape = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 4)
                 context.fill(shape, with: .color(.secondary.opacity(0.16)))
                 context.clip(to: shape)

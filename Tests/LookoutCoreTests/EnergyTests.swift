@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.pwr_mgt
 @testable import LookoutCore
 import Testing
 
@@ -78,4 +79,37 @@ private func energyCounter(_ pid: Int32 = 1, started: UInt64 = 1, energy: UInt64
     #expect(ValueFormat.watts(1.23) == "1.2 W")
     #expect(ValueFormat.watts(0.01) == "<0.1 W")
     #expect(ValueFormat.watts(0) == "0.0 W")
+}
+
+@Test func sleepPreventerOutsideEnergyRankingHasItsOwnProcessIdentity() throws {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let found = EnergyCollector.sleepPreventers(in: [
+        NSNumber(value: pid): [[kIOPMAssertionTypeKey: kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                kIOPMAssertionLevelKey: kIOPMAssertionLevelOn]]
+    ])
+    let process = try #require(found.first)
+    #expect(process.pid == pid && (process.started ?? 0) > 0)
+    #expect(!process.name.isEmpty)
+}
+
+@Test func openingEnergyDetailsCompletesTheSameSampleAndKeepsProcessIdentity() async throws {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let assertions: [NSNumber: [[String: Any]]] = [
+        NSNumber(value: pid): [[kIOPMAssertionTypeKey: kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                kIOPMAssertionLevelKey: kIOPMAssertionLevelOn]]
+    ]
+    let current = try #require(EnergyCollector.sleepPreventers(in: assertions).first)
+    let reused = EnergyProcessID(pid: pid, started: current.processID.started + 1)
+    let processes = [EnergyProcessReading(id: current.processID, name: "", watts: 1.5),
+                     EnergyProcessReading(id: reused, name: "", watts: 0.5)]
+    let summary = PowerReading(watts: 2, processes: processes, measuredCount: 2, readableCount: 2,
+                               totalCount: 3, detailsPending: true)
+    let reading = MetricReading(metric: .power, date: Date(), value: .power(summary))
+    let sampler = MetricSampler()
+    let detailed = await sampler.enrichEnergyDetails(reading)
+    guard case .power(let energy) = detailed.value else { Issue.record("Missing power reading"); return }
+    #expect(detailed.date == reading.date && energy.watts == summary.watts)
+    #expect(!energy.detailsPending && energy.processes.map(\.watts) == processes.map(\.watts))
+    #expect(energy.processes.map(\.name) == [current.name, "PID \(pid)"])
+    #expect(await sampler.invocationCounts().isEmpty)
 }

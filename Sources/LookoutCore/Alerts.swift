@@ -75,7 +75,17 @@ public struct AlertConfiguration: Codable, Equatable, Sendable {
         normalized.rules.first { $0.metric == metric } ?? AlertRule(metric: metric, threshold: 90, duration: 30)
     }
     public func hasEnabledRules(monitored: Set<Metric>) -> Bool {
-        normalized.rules.contains { $0.enabled && $0.metric.map(monitored.contains) == true }
+        guard !monitored.isEmpty else { return false }
+        var seen: UInt8 = 0
+        for rule in rules {
+            let resolved: Metric? = rule.id == Metric.disk.rawValue ? .ssd : rule.metric
+            guard let metric = resolved, let index = Self.supportedMetrics.firstIndex(of: metric) else { continue }
+            let bit: UInt8 = 1 << UInt8(index)
+            if seen & bit != 0 { continue }
+            seen |= bit
+            if rule.enabled && monitored.contains(metric) { return true }
+        }
+        return false
     }
 }
 

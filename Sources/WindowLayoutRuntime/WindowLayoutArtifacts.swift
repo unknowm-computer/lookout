@@ -54,7 +54,6 @@ struct WindowLayoutLogEvent: Codable {
     }
 
     private let directory: URL
-    private var log: Log?
 
     init(directory: URL = URL.applicationSupportDirectory.appending(path: "Lookout/Window Layout", directoryHint: .isDirectory)) {
         self.directory = directory
@@ -68,7 +67,6 @@ struct WindowLayoutLogEvent: Codable {
     func record(_ event: WindowLayoutLogEvent) {
         var history = loadLog()
         history.events = Array((history.events + [event]).suffix(100))
-        log = history
         if let data = encodeLog(history) { try? write(data, to: logURL) }
     }
 
@@ -113,7 +111,6 @@ struct WindowLayoutLogEvent: Codable {
     }
 
     private func loadLog() -> Log {
-        if let log { return log }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let data = read(logURL, limit: WindowHelperEndpoint.maximumTransferBytes),

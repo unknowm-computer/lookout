@@ -4,7 +4,7 @@ import LookoutCore
 /// Each enabled metric owns a constant width, including missing readings and unit changes.
 /// A template image lets macOS supply the correct menu-bar foreground in both appearances.
 @MainActor enum MenuBarRenderer {
-    private struct Cell {
+    fileprivate struct Cell: Equatable {
         let text: String
         let width: CGFloat
         var alignment: NSTextAlignment = .right
@@ -17,6 +17,27 @@ import LookoutCore
         var symbol: String? = nil
         var inlineCooling = false
         var coolingLeadingWidth: CGFloat = 0
+    }
+
+    private struct Layout {
+        let cells: [Cell]
+        let symbolMetric: Metric?
+        let symbolWidth: CGFloat
+        let totalWidth: CGFloat
+    }
+
+    struct RenderKey: Equatable {
+        fileprivate let cells: [Cell]
+        fileprivate let symbolMetric: Metric?
+        fileprivate let inlineCPU: String?
+        fileprivate let inlineGPU: String?
+        fileprivate let temperatureSelection: TemperatureMenuBarValue
+        fileprivate let coolingBand: CoolingTemperatureBand?
+        fileprivate let alerting: Set<Metric>
+        fileprivate let pressure: MemoryPressure?
+        fileprivate let memoryValueMode: CapacityMenuBarValue
+        fileprivate let storageMode: CapacityMenuBarValue
+        fileprivate let emptyMonitoringOff: Bool
     }
 
     struct HighlightedValue {
@@ -43,9 +64,32 @@ import LookoutCore
         let coloredSymbols: [ColoredSymbol]
     }
 
+    private struct SymbolKey: Hashable {
+        let name: String
+        let pointSize: CGFloat
+    }
+
+    private struct WidthKey: Hashable {
+        let text: String
+        let pointSize: CGFloat
+        let isMedium: Bool
+    }
+
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
     private static let networkFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
     private static let coolingInlineFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
+    private static let leftParagraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .left
+        return style
+    }()
+    private static let rightParagraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        return style
+    }()
+    private static var symbolCache: [SymbolKey: NSImage] = [:]
+    private static var widthCache: [WidthKey: CGFloat] = [:]
     private static let coolingIconWidth: CGFloat = 9
     private static let coolingIconGap: CGFloat = 3
     private static let coolingTemperatureWidth = width("120°", font: coolingInlineFont)
@@ -60,6 +104,49 @@ import LookoutCore
     private static let unitWidth = ["B/s", "KB/s", "MB/s", "GB/s", "pkt/s", "IO/s"].map { width($0, font: networkFont) }.max()!
     private static let arrowWidth = max(width("↓", font: networkFont), width("↑", font: networkFont))
 
+    private static func symbolImage(named name: String, pointSize: CGFloat, accessibilityDescription: String) -> NSImage? {
+        let key = SymbolKey(name: name, pointSize: pointSize)
+        if let cached = symbolCache[key] { return cached }
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription) else { return nil }
+        let configured = symbol.withSymbolConfiguration(.init(pointSize: pointSize, weight: .regular)) ?? symbol
+        if symbolCache.count >= 64 { symbolCache.removeAll(keepingCapacity: true) }
+        symbolCache[key] = configured
+        return configured
+    }
+
+    static func width(metrics: [Metric], showAlertSlot: Bool = false, compact: Bool = false,
+                      grouping: MenuBarGrouping = MenuBarGrouping(),
+                      values: MenuBarValuePreferences = MenuBarValuePreferences()) -> CGFloat {
+        buildLayout(metrics: metrics, readings: [:], showAlertSlot: showAlertSlot, hasAlert: false,
+                    compact: compact, grouping: grouping, values: values).totalWidth
+    }
+
+    static func renderKey(metrics: [Metric], readings: [Metric: MetricReading],
+                          showAlertSlot: Bool = false, hasAlert: Bool = false,
+                          compact: Bool = false, grouping: MenuBarGrouping = MenuBarGrouping(),
+                          values: MenuBarValuePreferences = MenuBarValuePreferences(),
+                          alerting: Set<Metric> = [], emptyMonitoringOff: Bool = false) -> RenderKey {
+        let layout = buildLayout(metrics: metrics, readings: readings, showAlertSlot: showAlertSlot,
+                                 hasAlert: hasAlert, compact: compact, grouping: grouping, values: values)
+        var pressure: MemoryPressure?
+        if case .memory(let memory) = readings[.memory]?.value { pressure = memory.pressure }
+        var coolingBand: CoolingTemperatureBand?
+        var inlineCPU: String?, inlineGPU: String?
+        if case .cooling(let cooling) = readings[.cooling]?.value {
+            coolingBand = cooling.band
+            if metrics.contains(.cooling) {
+                inlineCPU = coolingTemperature(.cooling(cooling), cpu: true, inline: true)
+                inlineGPU = coolingTemperature(.cooling(cooling), cpu: false, inline: true)
+            }
+        }
+        return RenderKey(cells: layout.cells, symbolMetric: layout.symbolMetric,
+                         inlineCPU: inlineCPU, inlineGPU: inlineGPU,
+                         temperatureSelection: values.temperature, coolingBand: coolingBand,
+                         alerting: alerting, pressure: pressure,
+                         memoryValueMode: values.memory, storageMode: values.storage,
+                         emptyMonitoringOff: emptyMonitoringOff)
+    }
+
     static func image(metrics: [Metric], readings: [Metric: MetricReading],
                       showAlertSlot: Bool = false, hasAlert: Bool = false,
                       compact: Bool = false, grouping: MenuBarGrouping = MenuBarGrouping(),
@@ -68,11 +155,9 @@ import LookoutCore
                      compact: compact, grouping: grouping, values: values).image
     }
 
-    static func presentation(metrics: [Metric], readings: [Metric: MetricReading],
-                      showAlertSlot: Bool = false, hasAlert: Bool = false,
-                      compact: Bool = false, grouping: MenuBarGrouping = MenuBarGrouping(),
-                      values: MenuBarValuePreferences = MenuBarValuePreferences(),
-                      alerting: Set<Metric> = []) -> Presentation {
+    private static func buildLayout(metrics: [Metric], readings: [Metric: MetricReading],
+                                    showAlertSlot: Bool, hasAlert: Bool, compact: Bool,
+                                    grouping: MenuBarGrouping, values: MenuBarValuePreferences) -> Layout {
         let metrics = metrics.filter { $0 != .cooling || values.temperature != .hidden }
         var cells: [Cell] = []
         if showAlertSlot { cells.append(Cell(text: hasAlert ? "!" : "", width: 4, alignment: .left)) }
@@ -147,21 +232,49 @@ import LookoutCore
         let labeledMetrics: [Metric] = [.network, .disk, .cooling]
         let symbolMetric = compact && metrics.count == 1 && !labeledMetrics.contains(metrics[0]) ? metrics[0] : nil
         let symbolWidth: CGFloat = symbolMetric == nil ? 0 : 20
-        let image = NSImage(size: NSSize(width: symbolWidth + cells.reduce(0) { $0 + $1.width }, height: height))
-        guard image.size.width > 0 else {
-            image.isTemplate = true
-            return Presentation(image: image, pressureFrame: nil, storageFrame: nil,
+        let totalWidth = symbolWidth + cells.reduce(0) { $0 + $1.width }
+        return Layout(cells: cells, symbolMetric: symbolMetric, symbolWidth: symbolWidth, totalWidth: totalWidth)
+    }
+
+    static func presentation(metrics: [Metric], readings: [Metric: MetricReading],
+                      showAlertSlot: Bool = false, hasAlert: Bool = false,
+                      compact: Bool = false, grouping: MenuBarGrouping = MenuBarGrouping(),
+                      values: MenuBarValuePreferences = MenuBarValuePreferences(),
+                      alerting: Set<Metric> = []) -> Presentation {
+        let layout = buildLayout(metrics: metrics, readings: readings, showAlertSlot: showAlertSlot,
+                                 hasAlert: hasAlert, compact: compact, grouping: grouping, values: values)
+        let size = NSSize(width: layout.totalWidth, height: height)
+        guard size.width > 0 else {
+            let empty = NSImage(size: size)
+            empty.isTemplate = true
+            return Presentation(image: empty, pressureFrame: nil, storageFrame: nil,
                                 highlightedValues: [], coloredSymbols: [])
         }
-        image.lockFocus()
-        if let metric = symbolMetric, let symbol = NSImage(systemSymbolName: metric.symbol, accessibilityDescription: metric.title) {
-            let configured = symbol.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)) ?? symbol
-            let scale = min(16 / configured.size.width, 16 / configured.size.height)
-            let size = NSSize(width: configured.size.width * scale, height: configured.size.height * scale)
-            configured.draw(in: NSRect(x: (16 - size.width) / 2, y: (height - size.height) / 2,
-                                      width: size.width, height: size.height))
+        let scale = max(2.0, NSScreen.main?.backingScaleFactor ?? 2.0)
+        let pixelsWide = max(1, Int(ceil(size.width * scale)))
+        let pixelsHigh = max(1, Int(ceil(size.height * scale)))
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            let empty = NSImage(size: size)
+            empty.isTemplate = true
+            return Presentation(image: empty, pressureFrame: nil, storageFrame: nil,
+                                highlightedValues: [], coloredSymbols: [])
         }
-        var x = symbolWidth
+        bitmap.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.cgContext.scaleBy(x: scale, y: scale)
+
+        if let metric = layout.symbolMetric,
+           let configured = symbolImage(named: metric.symbol, pointSize: 13, accessibilityDescription: metric.title) {
+            let ratio = min(16 / configured.size.width, 16 / configured.size.height)
+            let symbolSize = NSSize(width: configured.size.width * ratio, height: configured.size.height * ratio)
+            configured.draw(in: NSRect(x: (16 - symbolSize.width) / 2, y: (height - symbolSize.height) / 2,
+                                       width: symbolSize.width, height: symbolSize.height))
+        }
+        var x = layout.symbolWidth
         var pressureFrame: NSRect?
         var storageFrame: NSRect?
         var highlightedValues: [HighlightedValue] = []
@@ -171,12 +284,13 @@ import LookoutCore
             guard case .cooling(let value) = readings[.cooling]?.value else { return nil }
             switch value.band { case .normal: return nil; case .warm: return .systemOrange; case .hot: return .systemRed }
         }()
-        for cell in cells {
-            if let symbolName = cell.symbol, let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: Metric.cooling.title) {
-                let configured = symbol.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)) ?? symbol
+        for cell in layout.cells {
+            if let symbolName = cell.symbol,
+               let configured = symbolImage(named: symbolName, pointSize: 13, accessibilityDescription: Metric.cooling.title) {
                 let ratio = min(16 / configured.size.width, 16 / configured.size.height)
-                let size = NSSize(width: configured.size.width * ratio, height: configured.size.height * ratio)
-                let frame = NSRect(x: x + (cell.width - size.width) / 2, y: (height - size.height) / 2, width: size.width, height: size.height)
+                let symbolSize = NSSize(width: configured.size.width * ratio, height: configured.size.height * ratio)
+                let frame = NSRect(x: x + (cell.width - symbolSize.width) / 2, y: (height - symbolSize.height) / 2,
+                                   width: symbolSize.width, height: symbolSize.height)
                 if let coolingColor { coloredSymbols.append(ColoredSymbol(image: configured, frame: frame, color: coolingColor)) }
                 else { configured.draw(in: frame) }
             }
@@ -195,12 +309,11 @@ import LookoutCore
                     let itemWidth = coolingIconWidth + coolingIconGap + coolingTemperatureWidth
                     for (index, sensor) in values.temperature.metrics.enumerated() {
                         let itemX = rowStart + (index == 0 ? 0 : rowWidth - itemWidth)
-                        if let symbol = NSImage(systemSymbolName: sensor.symbol, accessibilityDescription: sensor.title) {
-                            let configured = symbol.withSymbolConfiguration(.init(pointSize: 9, weight: .regular)) ?? symbol
-                            let scale = min(coolingIconWidth / configured.size.width, coolingIconWidth / configured.size.height)
-                            let size = NSSize(width: configured.size.width * scale, height: configured.size.height * scale)
-                            let frame = NSRect(x: itemX + (coolingIconWidth - size.width) / 2,
-                                               y: bottom + (rowHeight - size.height) / 2, width: size.width, height: size.height)
+                        if let configured = symbolImage(named: sensor.symbol, pointSize: 9, accessibilityDescription: sensor.title) {
+                            let ratio = min(coolingIconWidth / configured.size.width, coolingIconWidth / configured.size.height)
+                            let symbolSize = NSSize(width: configured.size.width * ratio, height: configured.size.height * ratio)
+                            let frame = NSRect(x: itemX + (coolingIconWidth - symbolSize.width) / 2,
+                                               y: bottom + (rowHeight - symbolSize.height) / 2, width: symbolSize.width, height: symbolSize.height)
                             if let coolingColor { coloredSymbols.append(ColoredSymbol(image: configured, frame: frame, color: coolingColor)) }
                             else { configured.draw(in: frame) }
                         }
@@ -234,7 +347,9 @@ import LookoutCore
             }
             x += cell.width
         }
-        image.unlockFocus()
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: size)
+        image.addRepresentation(bitmap)
         image.isTemplate = true
         return Presentation(image: image, pressureFrame: pressureFrame, storageFrame: storageFrame,
                             highlightedValues: highlightedValues, coloredSymbols: coloredSymbols)
@@ -284,8 +399,7 @@ import LookoutCore
     private static func draw(_ text: String, cell: Cell, font: NSFont, x: CGFloat, bottom: CGFloat, rowHeight: CGFloat,
                              color: NSColor = .black) {
         guard !text.isEmpty else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = cell.alignment
+        let paragraph = cell.alignment == .left ? leftParagraph : rightParagraph
         let naturalWidth = width(text, font: font)
         // Keep rare extreme values inside their slot without enlarging the status item.
         let scale = naturalWidth > cell.width ? cell.width / naturalWidth : 1
@@ -301,6 +415,12 @@ import LookoutCore
     }
 
     private static func width(_ text: String, font: NSFont? = nil) -> CGFloat {
-        ceil((text as NSString).size(withAttributes: [.font: font ?? Self.font]).width)
+        let resolvedFont = font ?? Self.font
+        let key = WidthKey(text: text, pointSize: resolvedFont.pointSize, isMedium: resolvedFont === networkFont || resolvedFont === coolingInlineFont)
+        if let cached = widthCache[key] { return cached }
+        let value = ceil((text as NSString).size(withAttributes: [.font: resolvedFont]).width)
+        if widthCache.count >= 256 { widthCache.removeAll(keepingCapacity: true) }
+        widthCache[key] = value
+        return value
     }
 }

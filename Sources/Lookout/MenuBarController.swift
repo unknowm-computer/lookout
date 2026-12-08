@@ -21,6 +21,7 @@ import SwiftUI
         }
     }
     private var statusItems: [Slot: NSStatusItem] = [:]
+    private var slotRenderKeys: [Slot: MenuBarRenderer.RenderKey] = [:]
     private var started = false
     private var registrationID = UUID().uuidString
     private var displayMode: MenuBarDisplayMode?
@@ -29,6 +30,7 @@ import SwiftUI
     private var expansionGate = MenuBarExpansionGate()
     private let widthEstimator = MenuBarWidthEstimator()
     private var layoutTask: Task<Void, Never>?
+    private var layoutTimer: AnyCancellable?
     private struct LayoutConfiguration: Equatable {
         let order: [Metric]
         let enabled: Set<Metric>
@@ -78,19 +80,30 @@ import SwiftUI
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .sink { [weak self] _ in self?.scheduleLayoutCheck() }
             .store(in: &subscriptions)
-        Timer.publish(every: 2, on: .main, in: .common).autoconnect()
-            .sink { [weak self] _ in self?.scheduleLayoutCheck() }
-            .store(in: &subscriptions)
+        updateLayoutTimer()
         updateButton()
     }
     func stop() {
         started = false
         subscriptions.removeAll()
+        layoutTimer?.cancel()
+        layoutTimer = nil
         layoutTask?.cancel()
         popover.performClose(nil)
         detailWindow.close()
         for item in statusItems.values { removeStatusItem(item) }
         statusItems.removeAll()
+        slotRenderKeys.removeAll()
+    }
+    private func updateLayoutTimer() {
+        guard started, settings.menuBarDensity == .automatic else {
+            layoutTimer?.cancel()
+            layoutTimer = nil
+            return
+        }
+        guard layoutTimer == nil else { return }
+        layoutTimer = Timer.publish(every: 2, tolerance: 0.5, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.scheduleLayoutCheck() }
     }
     private func removeStatusItem(_ item: NSStatusItem) {
         NSStatusBar.system.removeStatusItem(item)
@@ -116,6 +129,8 @@ import SwiftUI
             automaticLimit = nil
             expansionGate = MenuBarExpansionGate()
             layoutConfiguration = nextLayout
+            slotRenderKeys.removeAll()
+            updateLayoutTimer()
             if settings.menuBarDensity == .automatic { layoutMessage = L10n.text("메뉴바 위치를 확인하는 중입니다.") }
         }
         let visible = settings.menuBarDensity.metrics(configuration: settings.menuBarConfiguration,
@@ -133,6 +148,7 @@ import SwiftUI
         if orderChanged || selectionChanged || groupingChanged {
             for item in statusItems.values { removeStatusItem(item) }
             statusItems.removeAll()
+            slotRenderKeys.removeAll()
             registrationID = UUID().uuidString
             placementOrder = settings.configuration.order
         }
@@ -143,6 +159,7 @@ import SwiftUI
         }
         for slot in Array(statusItems.keys) where !slots.contains(slot) {
             if let item = statusItems.removeValue(forKey: slot) { removeStatusItem(item) }
+            slotRenderKeys.removeValue(forKey: slot)
         }
         // New items enter from the left: create in reverse to preserve the settings order left to right.
         // Configured order owns each new layout. A fresh identity prevents macOS from
@@ -168,14 +185,20 @@ import SwiftUI
         let monitored = slot.unit == nil ? settings.configuration.enabled : Set(metrics)
         let alerting = Set(monitor.activeAlerts.map(\.metric)).intersection(monitored)
         let hasAlert = !alerting.isEmpty
+        let showAlertSlot = settings.alerts.hasEnabledRules(monitored: monitored)
+        let renderKey = MenuBarRenderer.renderKey(metrics: metrics, readings: monitor.readings,
+            showAlertSlot: showAlertSlot, hasAlert: hasAlert, compact: slot.unit != nil,
+            grouping: settings.configuration.menuBarGrouping, values: settings.menuBarValues,
+            alerting: alerting, emptyMonitoringOff: settings.configuration.enabled.isEmpty)
+        if slotRenderKeys[slot] == renderKey && button.image != nil { return }
+        slotRenderKeys[slot] = renderKey
         if metrics.isEmpty {
             button.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription:
                 settings.configuration.enabled.isEmpty ? L10n.text("Lookout · 모니터링 꺼짐") : L10n.text("Lookout · 전체 모니터링"))
             button.subviews.compactMap { $0 as? MenuBarAccentOverlay }.forEach { $0.removeFromSuperview() }
         } else {
             let presentation = MenuBarRenderer.presentation(metrics: metrics, readings: monitor.readings,
-                showAlertSlot: settings.alerts.hasEnabledRules(monitored: monitored),
-                hasAlert: hasAlert, compact: slot.unit != nil,
+                showAlertSlot: showAlertSlot, hasAlert: hasAlert, compact: slot.unit != nil,
                 grouping: settings.configuration.menuBarGrouping, values: settings.menuBarValues, alerting: alerting)
             button.image = presentation.image
             var pressure: MemoryPressure?
@@ -184,10 +207,11 @@ import SwiftUI
             MenuBarAccentOverlay.update(button: button, presentation: presentation,
                                         pressure: pressure, storageMode: settings.menuBarValues.storage)
         }
+        let summary = accessibilityValue(metrics: metrics)
         button.toolTip = (slot.unit.map { "Lookout · \($0.title)" } ?? L10n.text("Lookout · 전체 모니터링"))
-            + "\n" + accessibilityValue(metrics: metrics)
+            + "\n" + summary
         button.setAccessibilityLabel(slot.unit.map { "Lookout \($0.title)" } ?? L10n.text("Lookout 모니터링"))
-        button.setAccessibilityValue(accessibilityValue(metrics: metrics))
+        button.setAccessibilityValue(summary)
     }
     private func scheduleLayoutCheck() {
         guard settings.menuBarDensity == .automatic else { layoutTask?.cancel(); return }

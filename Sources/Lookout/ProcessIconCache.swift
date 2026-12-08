@@ -6,7 +6,7 @@ import LookoutCore
 @MainActor final class ProcessIconCache {
     static let shared = ProcessIconCache()
     static let iconSize: CGFloat = 14
-    private struct Entry { let image: NSImage? }
+    private struct Entry { let url: URL? }
     private var processes: [EnergyProcessID: Entry] = [:]
     private var insertionOrder: [EnergyProcessID] = []
     private let appIcons = NSCache<NSURL, NSImage>()
@@ -24,22 +24,31 @@ import LookoutCore
     }
 
     func image(for id: EnergyProcessID) -> NSImage? {
-        if let entry = processes[id] { return entry.image }
-        var image: NSImage?
-        if let url = appURL(id) {
-            image = appIcons.object(forKey: url as NSURL)
-            if image == nil, let source = loadIcon(url) {
-                image = Self.thumbnail(source)
-                if let image { appIcons.setObject(image, forKey: url as NSURL) }
+        let url: URL?
+        if let entry = processes[id] {
+            url = entry.url
+        } else {
+            url = appURL(id)
+            if insertionOrder.count >= capacity {
+                processes.removeValue(forKey: insertionOrder.removeFirst())
+            }
+            // A missing icon is cached too, so daemons are not looked up every sampling interval.
+            processes[id] = Entry(url: url)
+            insertionOrder.append(id)
+        }
+        guard let url else { return nil }
+        if let cached = appIcons.object(forKey: url as NSURL) { return cached }
+        return autoreleasepool {
+            MainActor.assumeIsolated {
+                guard let source = loadIcon(url), let image = Self.thumbnail(source) else { return nil }
+                appIcons.setObject(image, forKey: url as NSURL)
+                return image
             }
         }
-        if insertionOrder.count >= capacity {
-            processes.removeValue(forKey: insertionOrder.removeFirst())
-        }
-        // A missing icon is cached too, so daemons are not looked up every sampling interval.
-        processes[id] = Entry(image: image)
-        insertionOrder.append(id)
-        return image
+    }
+
+    func releaseImages() {
+        appIcons.removeAllObjects()
     }
 
     private static func applicationURL(_ id: EnergyProcessID) -> URL? {

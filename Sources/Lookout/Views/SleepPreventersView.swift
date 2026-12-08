@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SleepPreventersView: View {
     let preventers: [SleepPreventer]?
+    let loading: Bool
     @State private var expanded = false
 
     var body: some View {
@@ -47,7 +48,7 @@ struct SleepPreventersView: View {
             Text(L10n.text("잠자기 방지")).foregroundStyle(.secondary)
             Spacer()
             Text(preventers.map { $0.isEmpty ? L10n.text("없음") : L10n.text("\($0.count)개 프로세스") }
-                 ?? L10n.text("확인 불가"))
+                 ?? (loading ? L10n.text("측정을 시작하는 중") : L10n.text("확인 불가")))
         }
     }
 }

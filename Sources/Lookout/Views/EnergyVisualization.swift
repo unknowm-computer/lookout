@@ -43,7 +43,7 @@ struct EnergyVisualization: View {
                     .font(.system(size: 9)).foregroundStyle(.secondary)
             }
             Divider()
-            SleepPreventersView(preventers: energy?.sleepPreventers)
+            SleepPreventersView(preventers: energy?.sleepPreventers, loading: reading == nil || energy?.detailsPending == true)
         }
     }
 }
