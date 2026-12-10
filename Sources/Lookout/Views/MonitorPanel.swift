@@ -3,6 +3,11 @@ import LookoutCore
 import SwiftUI
 
 struct MonitorPanel: View {
+    private struct DocumentHeight: Equatable {
+        let columns: Int?
+        let height: CGFloat
+    }
+
     @ObservedObject var monitor: MonitoringCoordinator
     @ObservedObject var settings: SettingsStore
     @ObservedObject var notifications: NotificationService
@@ -10,16 +15,18 @@ struct MonitorPanel: View {
     var onDetach: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
     var onSizeChange: ((CGSize) -> Void)? = nil
+    var onContentHeightChange: ((CGFloat) -> Void)? = nil
     var presented = true
     var initialScreenHeight: CGFloat? = nil
     var selectedMetrics: [Metric]? = nil
+    var detachedColumns: Int? = nil
     @State private var visible = false
     @State private var panelOwner = UUID()
     @State private var screenHeight = NSScreen.main?.visibleFrame.height ?? 720
-    @State private var headerHeight: CGFloat = 36
-    @State private var footerHeight: CGFloat = 36
-    @State private var contentHeight: CGFloat?
-    @State private var tooltipViewportSize: CGSize?
+    @State private var headerHeight: CGFloat?
+    @State private var footerHeight: CGFloat?
+    @State private var documentHeight: DocumentHeight?
+    @State private var viewportSize: CGSize?
     @State private var isOpeningActivityMonitor = false
     @State private var activityMonitorError: String?
     private var metrics: [Metric] {
@@ -30,10 +37,62 @@ struct MonitorPanel: View {
     }
     private var scrollHeight: CGFloat {
         // The 80% limit includes the header and footer, not just the scrolling content.
-        let maximum = max(1, screenHeight * 0.8 - headerHeight - footerHeight - 2)
-        return min(contentHeight ?? maximum, maximum)
+        let maximum = max(1, screenHeight * 0.8 - (headerHeight ?? 37) - (footerHeight ?? 37))
+        return min(documentHeight?.height ?? maximum, maximum)
+    }
+    private var detachedPanelHeight: DocumentHeight? {
+        guard presented, let detachedColumns, let documentHeight, documentHeight.columns == detachedColumns,
+              let headerHeight, let footerHeight else { return nil }
+        return DocumentHeight(columns: detachedColumns, height: headerHeight + documentHeight.height + footerHeight)
+    }
+    private var contentFitsViewport: Bool {
+        guard let documentHeight, documentHeight.columns == detachedColumns else { return false }
+        let viewportHeight = detachedColumns == nil ? scrollHeight : viewportSize?.height
+        guard let viewportHeight else { return false }
+        return documentHeight.height <= viewportHeight
     }
     var body: some View {
+        VStack(spacing: 0) {
+            header
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+            scrollingMetrics
+            footer
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+        }
+        .frame(width: detachedColumns == nil ? DetailMetricColumns.preferredColumnWidth : nil)
+        .fixedSize(horizontal: false, vertical: detachedColumns == nil)
+        .environmentObject(monitor.coolingControl)
+        .background(.regularMaterial)
+        .alert(L10n.text("활성 상태 보기를 열 수 없습니다."), isPresented: Binding(
+            get: { activityMonitorError != nil },
+            set: { if !$0 { activityMonitorError = nil } }
+        )) {
+            Button(L10n.text("확인"), role: .cancel) { activityMonitorError = nil }
+        } message: { Text(activityMonitorError ?? "") }
+        .background {
+            if detachedColumns == nil { PanelScreenReader { screenHeight = $0 } }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { onSizeChange?($0) }
+        .onChange(of: detachedPanelHeight, initial: true) { _, size in
+            if let size { onContentHeightChange?(size.height) }
+        }
+        .onAppear {
+            if let initialScreenHeight { screenHeight = initialScreenHeight }
+            visible = presented
+        }
+        .onChange(of: presented) { _, value in
+            visible = value
+        }
+        .onChange(of: presented ? metrics : nil, initial: true) { _, shown in
+            monitor.setDetailPanelMetrics(shown, owner: panelOwner)
+        }
+        .onDisappear {
+            visible = false
+            monitor.setDetailPanelMetrics(nil, owner: panelOwner)
+        }
+    }
+
+    private var header: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("LOOKOUT").font(.system(size: 10, weight: .semibold)).tracking(1.6)
@@ -49,52 +108,13 @@ struct MonitorPanel: View {
                     .help(L10n.text("상세 정보를 독립 창으로 열기"))
                 }
             }.padding(.horizontal, 16).padding(.vertical, 12)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
             Divider()
-            if metrics.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "chart.bar.xaxis").font(.system(size: 28)).foregroundStyle(.secondary)
-                    Text(L10n.text("모니터링 항목을 선택하세요")).font(.system(size: 12))
-                    Text(L10n.text("설정에서 필요한 항목만 켤 수 있습니다.")).font(.system(size: 11)).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity).padding(.vertical, 34)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            Color.clear.frame(height: 0).id("panel-top")
-                            if !activeAlerts.isEmpty {
-                                ActiveAlertsView(alerts: activeAlerts, readings: monitor.readings)
-                                Divider()
-                            }
-                            ForEach(metrics) { metric in
-                                MetricSection(metric: metric, reading: monitor.readings[metric],
-                                              history: monitor.histories[metric] ?? HistoryBuffer(),
-                                              end: monitor.lastUpdate, visible: visible,
-                                              chartStyle: settings.charts.style(for: metric), showsSwapDetails: settings.showsSwapDetails,
-                                              processDetails: monitor.processDetails,
-                                              detailsInitiallyExpanded: settings.menuBarDisplayMode == .individual)
-                                    .environment(\.activityRateBasis, settings.configuration.rateBasis(for: metric))
-                                if metric != metrics.last { Divider().padding(.horizontal, 16) }
-                            }
-                        }
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                    }.frame(height: scrollHeight)
-                    .defaultScrollAnchor(.top, for: .alignment)
-                    .defaultScrollAnchor(.top, for: .sizeChanges)
-                    .scrollDisabled(contentHeight.map { $0 <= scrollHeight } ?? false)
-                    .scrollBounceBehavior(.basedOnSize)
-                    .onAppear {
-                        proxy.scrollTo("panel-top", anchor: .top)
-                    }
-                    .onChange(of: notifications.panelRequest) { _, _ in proxy.scrollTo("panel-top", anchor: .top) }
-                }
-                // Rebuild the viewport when items are removed/reordered so an old offset cannot
-                // survive into a shorter, non-scrollable panel. Metric sampling stays independent.
-                .id(metrics)
-                .coordinateSpace(name: UsageTooltipSpace.viewport)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { tooltipViewportSize = $0 }
-                .environment(\.usageTooltipViewportSize, tooltipViewportSize)
-            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var footer: some View {
+        VStack(spacing: 0) {
             Divider()
             HStack {
                 Button {
@@ -123,34 +143,76 @@ struct MonitorPanel: View {
             }
             .buttonStyle(PanelActionButtonStyle(borderless: true)).font(.system(size: 11))
             .padding(.horizontal, 16).padding(.vertical, 11)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
         }
-        .frame(width: 340)
-        // Report the intrinsic content height to either the preview window or the native popover.
         .fixedSize(horizontal: false, vertical: true)
-        .environmentObject(monitor.coolingControl)
-        .background(.regularMaterial)
-        .alert(L10n.text("활성 상태 보기를 열 수 없습니다."), isPresented: Binding(
-            get: { activityMonitorError != nil },
-            set: { if !$0 { activityMonitorError = nil } }
-        )) {
-            Button(L10n.text("확인"), role: .cancel) { activityMonitorError = nil }
-        } message: { Text(activityMonitorError ?? "") }
-        .background(PanelScreenReader { screenHeight = $0 })
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { onSizeChange?($0) }
-        .onAppear {
-            if let initialScreenHeight { screenHeight = initialScreenHeight }
-            visible = presented
+    }
+
+    private var scrollingMetrics: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("panel-top")
+                    if metrics.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "chart.bar.xaxis").font(.system(size: 28)).foregroundStyle(.secondary)
+                            Text(L10n.text("모니터링 항목을 선택하세요")).font(.system(size: 12))
+                            Text(L10n.text("설정에서 필요한 항목만 켤 수 있습니다.")).font(.system(size: 11)).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity).padding(.vertical, 34)
+                    } else {
+                        metricContent
+                    }
+                }
+                .onGeometryChange(for: DocumentHeight.self) {
+                    DocumentHeight(columns: detachedColumns, height: $0.size.height)
+                } action: { documentHeight = $0 }
+            }.frame(height: detachedColumns == nil ? scrollHeight : nil)
+            .defaultScrollAnchor(.topLeading, for: .alignment)
+            .defaultScrollAnchor(.topLeading, for: .sizeChanges)
+            .scrollDisabled(contentFitsViewport)
+            .scrollIndicators(contentFitsViewport ? .hidden : .automatic, axes: .vertical)
+            .scrollBounceBehavior(.basedOnSize)
+            .onAppear {
+                proxy.scrollTo("panel-top", anchor: .topLeading)
+            }
+            .onChange(of: notifications.panelRequest) { _, _ in proxy.scrollTo("panel-top", anchor: .topLeading) }
         }
-        .onChange(of: presented) { _, value in
-            visible = value
+        // Rebuild the viewport when items are removed/reordered so an old offset cannot
+        // survive into a shorter, non-scrollable panel. Metric sampling stays independent.
+        .id(metrics)
+        .coordinateSpace(name: UsageTooltipSpace.viewport)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
+        .environment(\.usageTooltipViewportSize, viewportSize)
+    }
+
+    @ViewBuilder private var metricContent: some View {
+        if !activeAlerts.isEmpty {
+            ActiveAlertsView(alerts: activeAlerts, readings: monitor.readings)
+            Divider()
         }
-        .onChange(of: presented ? metrics : nil, initial: true) { _, shown in
-            monitor.setDetailPanelMetrics(shown, owner: panelOwner)
+        if let detachedColumns {
+            DetailMetricColumns(columns: detachedColumns) { metricSections }
+                .background {
+                    if detachedColumns == 2 {
+                        Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+                    }
+                }
+        } else {
+            metricSections
         }
-        .onDisappear {
-            visible = false
-            monitor.setDetailPanelMetrics(nil, owner: panelOwner)
+    }
+
+    private var metricSections: some View {
+        let displayed = metrics
+        let columns = detachedColumns ?? 1
+        return ForEach(Array(displayed.enumerated()), id: \.element) { index, metric in
+            VStack(spacing: 0) {
+                MetricSection(metric: metric, reading: monitor.readings[metric], history: monitor.histories[metric] ?? HistoryBuffer(),
+                              end: monitor.lastUpdate, visible: visible, chartStyle: settings.charts.style(for: metric),
+                              showsSwapDetails: settings.showsSwapDetails, processDetails: monitor.processDetails,
+                              detailsInitiallyExpanded: settings.menuBarDisplayMode == .individual)
+                    .environment(\.activityRateBasis, settings.configuration.rateBasis(for: metric))
+                if index + columns < displayed.count { Divider().padding(.horizontal, 16) }
+            }
         }
     }
 }

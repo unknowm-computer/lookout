@@ -13,6 +13,10 @@ import LookoutCore
     @Published private(set) var menuBarPriority: [Metric]
     @Published private(set) var menuBarValues: MenuBarValuePreferences
     var menuBarConfiguration: MonitorConfiguration { menuBarValues.menuBarConfiguration(from: configuration) }
+    var detailWindowColumns: Int {
+        get { defaults.integer(forKey: "detailWindowColumns.v1") == 2 ? 2 : 1 }
+        set { defaults.set(newValue == 2 ? 2 : 1, forKey: "detailWindowColumns.v1") }
+    }
     private let defaults: UserDefaults
     let capabilities: MonitoringCapabilities
     static let key = "monitorSettings.v1"

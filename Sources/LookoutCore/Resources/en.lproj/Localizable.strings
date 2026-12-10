@@ -344,6 +344,9 @@
 "창으로 분리" = "Detach Window";
 "상세 정보를 독립 창으로 열기" = "Open details in a separate window";
 "Lookout 상세 정보" = "Lookout Details";
+"열 수" = "Columns";
+"1열" = "One column";
+"2열" = "Two columns";
 "닫기" = "Close";
 "시스템 온도" = "System temperature";
 "시스템 자동" = "System automatic";
