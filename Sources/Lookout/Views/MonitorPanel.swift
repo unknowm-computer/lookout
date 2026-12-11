@@ -239,7 +239,7 @@ private struct MetricSection: View {
         guard let value = reading?.value else { return "—" }
         switch value {
         case .cooling(let value): return value.temperature.map(ValueFormat.temperature) ?? "—"
-        case .cpu(let value): return ValueFormat.percent(value)
+        case .cpu(let value, _): return ValueFormat.percent(value)
         case .memory(let value): return "\(ValueFormat.memory(value.used)) / \(ValueFormat.memory(value.total))"
         case .network(let value): return value.interface
         case .disk: return ""

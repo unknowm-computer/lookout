@@ -2,6 +2,23 @@ import Foundation
 import LookoutCore
 import Testing
 
+@Test func cpuChartsKeepTotalAndUserSharesFromTheSameTickInterval() throws {
+    let baseline = CPUTicks(user: 20, system: 10, idle: 50, nice: 10)
+    let current = CPUTicks(user: 45, system: 20, idle: 110, nice: 15)
+    let sample = try #require(current.reading(since: baseline))
+    #expect(sample.primary == 40 && sample.secondary == 30)
+    #expect(baseline.reading(since: baseline) == nil)
+    #expect(baseline.reading(since: current) == nil)
+    let end = Date()
+    var history = HistoryBuffer()
+    history.append(MetricReading(metric: .cpu, date: end.addingTimeInterval(-1), value: sample), interval: 1)
+    history.append(MetricReading(metric: .cpu, date: end, value: .cpu(60, user: 50)), interval: 1)
+    let bar = try #require(ChartData.bars(history: history.points, end: end).last)
+    #expect(bar.primary == 50 && bar.secondary == 40)
+    let stats = ChartData.usageStatistics(history: history.points, end: end)
+    #expect(stats.average == 50 && stats.maximum == 60)
+}
+
 @Test func memoryChartChoicesRecoverLegacyLineWithoutChangingOtherMetrics() {
     #expect(ChartStyle.available(for: .memory) == [.automatic, .bar, .gauge])
     #expect(ChartStyle.available(for: .cpu).contains(.line))

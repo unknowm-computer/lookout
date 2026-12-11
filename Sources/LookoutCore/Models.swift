@@ -195,7 +195,8 @@ public struct GPUReading: Sendable {
 }
 
 public enum ReadingValue: Sendable {
-    case cpu(Double)
+    /// Total busy percentage and its user-space share (including nice-priority work).
+    case cpu(Double, user: Double?)
     case memory(MemoryReading)
     case storage(DiskCapacityReading)
     case network(NetworkReading)
@@ -203,13 +204,15 @@ public enum ReadingValue: Sendable {
     case power(PowerReading)
     case gpu(GPUReading)
     case cooling(CoolingReading)
+    public static func cpu(_ total: Double) -> Self { .cpu(total, user: nil) }
     public var primary: Double? {
         switch self {
-        case .cpu(let value): value; case .memory(let value): value.percent; case .storage(let value): value.percent; case .network(let value): value.download
+        case .cpu(let total, _): total; case .memory(let value): value.percent; case .storage(let value): value.percent; case .network(let value): value.download
         case .disk(let value): value.activity?.read; case .power(let value): value.watts; case .gpu(let value): value.utilization; case .cooling(let value): value.temperature
         }
     }
     public var secondary: Double? {
+        if case .cpu(_, let user) = self { return user }
         if case .network(let value) = self { return value.upload }
         if case .disk(let value) = self { return value.activity?.write }
         return nil

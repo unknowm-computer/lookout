@@ -4,6 +4,23 @@ import LookoutCore
 import SwiftUI
 import Testing
 
+@Test func cpuGaugeMapsUserSystemAndIdleToTheirPercentagesAndHoverTargets() {
+    let segments = cpuUsageSegments(total: 40, user: 30)
+    #expect(segments.map(\.fraction) == [0.3, 0.1, 0.6])
+    #expect(segments.map(\.summary) == [
+        "\(L10n.text("사용자")) 30%", "\(L10n.text("시스템")) 10%", "\(L10n.text("유휴")) 60%"
+    ])
+    let gauge = UsageGaugeGeometry(size: CGSize(width: 108, height: 66))
+    for (fraction, id) in [(0.15, "user"), (0.35, "system"), (0.7, "idle")] {
+        let angle = Double.pi * (1 + fraction)
+        let point = CGPoint(x: gauge.center.x + gauge.radius * cos(angle), y: gauge.center.y + gauge.radius * sin(angle))
+        #expect(gauge.segmentID(at: point, segments: segments) == id)
+    }
+    #expect(cpuUsageSegments(total: nil, user: nil).isEmpty)
+    #expect(cpuUsageSegments(total: 0, user: 0).map(\.fraction) == [0, 0, 1])
+    #expect(cpuUsageSegments(total: 100, user: 100).map(\.fraction) == [1, 0, 0])
+}
+
 @Test func gaugeTooltipFollowsPointerAndStaysInsideViewport() {
     let size = CGSize(width: 150, height: 22)
     let bounds = CGRect(x: 6, y: 6, width: 328, height: 288)

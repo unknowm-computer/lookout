@@ -133,11 +133,6 @@ struct SettingsView: View {
                 Text(L10n.text("SSD 저장공간은 위 SSD 항목의 설정을 따릅니다."))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if settings.configuration.enabled.contains(.cooling) {
-                    Text(L10n.text("시스템 온도는 최소 5초 간격으로 확인합니다."))
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
             VStack(alignment: .leading, spacing: 7) {
                 HStack {

@@ -18,6 +18,7 @@ private final class LifecycleCoolingCollector: CoolingSampling {
     init(counts: CoolingLifecycleCounts) { self.counts = counts }
     func reset() { counts.reset() }
     func sample(uptime: Double, force: Bool) throws -> CoolingReading {
+        #expect(force, "Each monitoring tick must read a fresh temperature")
         counts.sampled()
         return CoolingReading(cpu: 88, gpu: 70, fans: [], band: .hot, uptime: uptime, canControl: false)
     }
@@ -34,7 +35,7 @@ private final class LifecycleCoolingCollector: CoolingSampling {
         let reading = try #require(readings.first)
         #expect(reading.metric == .cooling && reading.value?.primary == 88)
     }
-    // No reset means the real collector can retain its five-second cache and band hysteresis.
+    // Keep the sensor connection and temperature band across monitoring ticks.
     #expect(counts.values.samples == 3 && counts.values.resets == 0)
     let disabled = await sampler.collect(MonitorConfiguration(enabled: []))
     #expect(disabled.isEmpty && counts.values.samples == 3 && counts.values.resets == 1)

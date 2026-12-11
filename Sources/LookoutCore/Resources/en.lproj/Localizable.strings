@@ -141,7 +141,6 @@
 "오른쪽 손잡이를 드래그하여 우선순위를 바꿉니다. 평소 배치 순서는 유지됩니다." = "Drag the handles on the right to change priority. The normal display order stays the same.";
 "모니터링 꺼짐" = "Monitoring off";
 "{0} · 측정값 없음" = "{0} · No reading";
-"최근 5분 · 5초 평균" = "Last 5 minutes · 5-second average";
 "최근 5분 기록" = "Last 5 minutes";
 "평균" = "Average";
 "최고" = "Peak";
@@ -150,6 +149,10 @@
 " · 사용률 {0}" = " · Usage {0}";
 "현재 전체 사용률" = "Current total usage";
 "현재 사용률 게이지" = "Current usage gauge";
+"사용자" = "User";
+"시스템" = "System";
+"유휴" = "Idle";
+"CPU 사용률 게이지" = "CPU usage gauge";
 "메모리 구성 게이지" = "Memory composition gauge";
 "사용 {0}" = "Used {0}";
 "여유 {0}" = "Available {0}";
@@ -374,7 +377,6 @@
 "시스템 설정에서 허용" = "Allow in System Settings";
 "팬 제어 활성화" = "Enable fan control";
 "센서 또는 팬 정보를 확인할 수 없어 제어를 사용할 수 없습니다." = "Control is unavailable because sensor or fan information is missing.";
-"시스템 온도는 최소 5초 간격으로 확인합니다." = "System temperature is sampled at least 5 seconds apart.";
 "온도 기반 제어는 M1 Pro용 시험 기능입니다." = "Temperature-based control is experimental on M1 Pro.";
 
 "이미 다른 팬 제어가 사용 중입니다. 해당 앱을 시스템 자동으로 바꾼 뒤 다시 선택하세요." = "Another fan controller is active. Set it to system automatic before trying again.";

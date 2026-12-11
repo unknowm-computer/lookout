@@ -11,12 +11,15 @@ public struct CPUTicks: Sendable {
         self.user = user; self.system = system; self.idle = idle; self.nice = nice
     }
     public func usage(since old: CPUTicks) -> Double? {
-        let current = [user, system, idle, nice], previous = [old.user, old.system, old.idle, old.nice]
-        guard zip(current, previous).allSatisfy({ $0 >= $1 }) else { return nil }
-        let delta = zip(current, previous).map { $0 - $1 }
-        let total = delta.reduce(0, +)
-        guard total > 0 else { return nil }
-        return Double(total - delta[2]) / Double(total) * 100
+        reading(since: old)?.primary
+    }
+    public func reading(since old: CPUTicks) -> ReadingValue? {
+        guard user >= old.user, nice >= old.nice, system >= old.system, idle >= old.idle else { return nil }
+        let userTicks = Double(user - old.user) + Double(nice - old.nice)
+        let busyTicks = userTicks + Double(system - old.system)
+        let allTicks = busyTicks + Double(idle - old.idle)
+        guard allTicks > 0 else { return nil }
+        return .cpu(busyTicks / allTicks * 100, user: userTicks / allTicks * 100)
     }
 }
 
@@ -212,13 +215,13 @@ public actor MetricSampler {
                     switch metric {
                     case .cooling:
                         do { return MetricReading(metric: metric, date: date,
-                            value: .cooling(try coolingCollector.sample(uptime: ProcessInfo.processInfo.systemUptime, force: false))) }
+                            value: .cooling(try coolingCollector.sample(uptime: ProcessInfo.processInfo.systemUptime, force: true))) }
                         catch { return MetricReading(metric: metric, date: date, value: nil, message: L10n.text("온도와 팬 정보를 읽을 수 없습니다.")) }
                     case .cpu:
                         let current = try SystemMetrics.cpu()
-                        let value = previousCPU.flatMap { current.usage(since: $0) }
+                        let value = previousCPU.flatMap { current.reading(since: $0) }
                         previousCPU = current
-                        return MetricReading(metric: metric, date: date, value: value.map(ReadingValue.cpu),
+                        return MetricReading(metric: metric, date: date, value: value,
                                              message: value == nil ? L10n.text("다음 측정을 기다리는 중") : nil)
                     case .memory:
                         return MetricReading(metric: metric, date: date, value: .memory(try SystemMetrics.memory()))

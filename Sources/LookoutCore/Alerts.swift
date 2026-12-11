@@ -186,7 +186,6 @@ public struct AlertEngine: Sendable {
             } else if case .cooling(let cooling) = reading.value {
                 sampleUptime = cooling.uptime
                 observedAt = reading.date
-                // Temperature has its own >=5s cache; repeated values do not confirm duration.
                 guard sampleUptime.isFinite, sampleUptime >= 0, sampleUptime <= uptime else {
                     state.pendingSince = nil; state.recoverySince = nil; state.lastSample = nil
                     state.notificationEligible = false; states[metric] = state; continue
@@ -196,8 +195,7 @@ public struct AlertEngine: Sendable {
             let allowedGap: Double
             if case .storage(let capacity) = reading.value {
                 allowedGap = max(75, Double(capacity.pollingInterval) * 2.5)
-            } else if metric == .cooling { allowedGap = Double(max(5, interval)) * 2.5 }
-            else { allowedGap = Double(interval) * 2.5 }
+            } else { allowedGap = Double(interval) * 2.5 }
             if let previous = state.lastSample, sampleUptime <= previous || sampleUptime - previous > allowedGap {
                 state.pendingSince = nil; state.recoverySince = nil
             }
@@ -225,7 +223,7 @@ public struct AlertEngine: Sendable {
     }
     private func value(for reading: MetricReading) -> Double? {
         switch (reading.metric, reading.value) {
-        case (.cpu, .cpu(let value)): return (0...100).contains(value) ? value : nil
+        case (.cpu, .cpu(let value, _)): return (0...100).contains(value) ? value : nil
         case (.memory, .memory(let value)): return value.percent
         case (.gpu, .gpu(let value)): return (0...100).contains(value.utilization) ? value.utilization : nil
         case (.ssd, .storage(let value)): return value.total > 0 ? value.available / 1e9 : nil

@@ -30,14 +30,18 @@ private func temperatureSample(cpu: Double?, gpu: Double?, sampledAt: Double, no
         engine.evaluate([reading], configuration: config, monitored: [.cooling], uptime: now, interval: 1)
     }
     #expect(check(temperatureSample(cpu: 65, gpu: 92, sampledAt: 0), now: 0).isEmpty)
-    // Re-reading a cached temperature even much later does not confirm ten hot seconds.
+    // A repeated observation and a ten-second gap at a one-second interval cannot confirm an alert.
     #expect(check(temperatureSample(cpu: 65, gpu: 92, sampledAt: 0, now: 10), now: 10).isEmpty)
-    #expect(check(temperatureSample(cpu: 93, gpu: 65, sampledAt: 10), now: 10).count == 1)
+    for second in 10..<20 {
+        let time = Double(second)
+        #expect(check(temperatureSample(cpu: 65, gpu: 92, sampledAt: time), now: time).isEmpty)
+    }
+    #expect(check(temperatureSample(cpu: 93, gpu: 65, sampledAt: 20), now: 20).count == 1)
     let event = try #require(engine.active.first)
     #expect(event.metric == .cooling && event.value == 93)
     #expect(event.message.contains(ValueFormat.temperature(93)) && !event.message.contains("%"))
     #expect(event.title == L10n.text("시스템 온도 높음"))
-    #expect(check(temperatureSample(cpu: nil, gpu: 94, sampledAt: 15), now: 15).isEmpty)
+    #expect(check(temperatureSample(cpu: nil, gpu: 94, sampledAt: 21), now: 21).isEmpty)
     #expect(engine.active.first?.id == event.id && engine.active.first?.value == 94)
     #expect(engine.notificationEligibleIDs == [event.id])
 }
@@ -53,7 +57,8 @@ private func temperatureSample(cpu: Double?, gpu: Double?, sampledAt: Double, no
     #expect(first != nil)
     _ = check(86, at: 6)
     _ = check(85, at: 12)
-    _ = check(85, at: 24, sampledAt: 12)
+    _ = check(85, at: 18)
+    _ = check(85, at: 24, sampledAt: 18)
     #expect(engine.active.first?.id == first?.id)
     _ = check(85, at: 24)
     #expect(engine.active.isEmpty && engine.notificationEligibleIDs.isEmpty)

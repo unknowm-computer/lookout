@@ -25,9 +25,14 @@ struct MetricChart: View {
                 }
                 context.stroke(grid, with: .color(.secondary.opacity(0.18)), style: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
                 context.clip(to: Path(CGRect(origin: .zero, size: size)))
-                drawSeries(context: &context, size: size, upper: bound, secondary: false, color: color, fill: metric != .cooling)
-                if (metric == .network || metric == .disk || metric == .cooling) {
-                    drawSeries(context: &context, size: size, upper: bound, secondary: true, color: .orange, fill: false)
+                if metric == .cpu {
+                    drawSeries(context: &context, size: size, upper: bound, value: \.secondary, color: .blue, fill: true)
+                    drawSeries(context: &context, size: size, upper: bound, value: \.primary, baseline: \.secondary, color: .orange, fill: true)
+                } else {
+                    drawSeries(context: &context, size: size, upper: bound, value: \.primary, color: color, fill: metric != .cooling)
+                    if metric == .network || metric == .disk || metric == .cooling {
+                        drawSeries(context: &context, size: size, upper: bound, value: \.secondary, color: .orange, fill: false)
+                    }
                 }
             }
             VStack(alignment: .trailing, spacing: 0) {
@@ -57,38 +62,49 @@ struct MetricChart: View {
         (metric == .network || metric == .disk) ? rateBasis.format(value, for: metric) : metric == .power ? ValueFormat.watts(value) : metric == .cooling ? ValueFormat.temperature(value) : "\(Int(value))"
     }
     private func drawSeries(context: inout GraphicsContext, size: CGSize, upper: Double,
-                            secondary: Bool, color: Color, fill: Bool) {
+                            value: KeyPath<HistoryPoint, Double?>, baseline: KeyPath<HistoryPoint, Double?>? = nil,
+                            color: Color, fill: Bool) {
         let start = end.addingTimeInterval(-300)
         var coordinates: [CGPoint] = []
+        var lowerEdge: [CGPoint] = []
+        func flush() {
+            drawPath(context: &context, size: size, coordinates: coordinates, lowerEdge: lowerEdge, color: color, fill: fill)
+            coordinates.removeAll(keepingCapacity: true)
+            lowerEdge.removeAll(keepingCapacity: true)
+        }
+        func y(_ value: Double) -> CGFloat { size.height * (1 - min(upper, max(0, value)) / upper) }
         var activeSegment: Int?
         for point in history {
             guard point.date >= start && point.date <= end else { continue }
             if activeSegment != point.segment {
-                drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
-                coordinates.removeAll(keepingCapacity: true)
+                flush()
                 activeSegment = point.segment
             }
-            guard let value = secondary ? point.secondary : point.primary, value.isFinite else {
-                drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
-                coordinates.removeAll(keepingCapacity: true)
-                continue
+            guard let top = point[keyPath: value], top.isFinite else { flush(); continue }
+            let x = point.date.timeIntervalSince(start) / 300 * size.width
+            if let baseline {
+                guard let bottom = point[keyPath: baseline], bottom.isFinite else { flush(); continue }
+                lowerEdge.append(CGPoint(x: x, y: y(bottom)))
             }
-            coordinates.append(CGPoint(x: point.date.timeIntervalSince(start) / 300 * size.width,
-                                       y: size.height * (1 - min(upper, max(0, value)) / upper)))
+            coordinates.append(CGPoint(x: x, y: y(top)))
         }
-        drawPath(context: &context, size: size, coordinates: coordinates, color: color, fill: fill)
+        flush()
     }
-    private func drawPath(context: inout GraphicsContext, size: CGSize, coordinates: [CGPoint], color: Color, fill: Bool) {
+    private func drawPath(context: inout GraphicsContext, size: CGSize, coordinates: [CGPoint], lowerEdge: [CGPoint], color: Color, fill: Bool) {
         guard let first = coordinates.first, let last = coordinates.last else { return }
         var line = Path()
         line.move(to: first)
         for coordinate in coordinates.dropFirst() { line.addLine(to: coordinate) }
         if fill {
             var area = line
-            area.addLine(to: CGPoint(x: last.x, y: size.height))
-            area.addLine(to: CGPoint(x: first.x, y: size.height))
+            if lowerEdge.isEmpty {
+                area.addLine(to: CGPoint(x: last.x, y: size.height))
+                area.addLine(to: CGPoint(x: first.x, y: size.height))
+            } else {
+                for coordinate in lowerEdge.reversed() { area.addLine(to: coordinate) }
+            }
             area.closeSubpath()
-            context.fill(area, with: .color(color.opacity(0.12)))
+            context.fill(area, with: .color(color.opacity(metric == .cpu ? 0.3 : 0.12)))
         }
         context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
         if coordinates.count == 1 {

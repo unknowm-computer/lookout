@@ -22,6 +22,7 @@ struct MetricVisualization: View {
     private var style: ChartStyle { preference.resolved(for: metric) }
     private var showsHistoryBars: Bool { style == .bar && [.cpu, .gpu, .network].contains(metric) }
     var body: some View {
+        let cpuSegments = metric == .cpu ? cpuUsageSegments(total: reading?.value?.primary, user: reading?.value?.secondary) : []
         VStack(alignment: .leading, spacing: 8) {
             if metric == .memory {
                 MemoryMetricVisualization(reading: reading, history: history, end: end, style: style,
@@ -38,17 +39,25 @@ struct MetricVisualization: View {
                 line
             } else if showsHistoryBars {
                 HistoryBarChart(metric: metric, history: history, end: end, color: color).frame(height: (metric == .network || metric == .disk) ? 82 : 66)
-                if metric != .network {
-                    Text(L10n.text("최근 5분 · 5초 평균")).font(.system(size: 9)).foregroundStyle(.secondary)
-                }
             } else if style == .gauge && [.cpu, .gpu, .memory, .disk].contains(metric) {
                 PercentGaugeHistory(metric: metric, value: reading?.value?.primary,
-                                    history: history, end: end, color: color)
+                                    history: history, end: end, color: color,
+                                    segments: cpuSegments.isEmpty ? nil : cpuSegments)
             } else {
                 CurrentMetricBar(metric: metric, value: reading?.value, color: color)
                 // A current-value display never replaces access to the existing history.
                 DisclosureGroup(L10n.text("최근 5분 기록"), isExpanded: $historyExpanded) { line.padding(.top, 5) }
                     .font(.system(size: 10)).tint(.secondary)
+            }
+            if !cpuSegments.isEmpty {
+                HStack(spacing: 16) {
+                    ForEach(cpuSegments.prefix(2)) { segment in
+                        HStack(spacing: 4) {
+                            Circle().fill(segment.color).frame(width: 5, height: 5)
+                            Text(segment.summary).monospacedDigit()
+                        }
+                    }
+                }.font(.system(size: 10)).foregroundStyle(.secondary)
             }
         }.onChange(of: initiallyExpanded) { _, value in historyExpanded = value }
     }
@@ -67,7 +76,7 @@ struct PercentGaugeHistory: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .bottom, spacing: 14) {
-                PercentGauge(value: value, color: color, segments: segments).frame(width: 108, height: 66)
+                PercentGauge(metric: metric, value: value, color: color, segments: segments).frame(width: 108, height: 66)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(L10n.text("최근 5분 기록")).font(.system(size: 9)).foregroundStyle(.secondary)
                     MetricChart(metric: metric, history: history, end: end, color: color).frame(height: 50)
@@ -122,7 +131,14 @@ struct HistoryBarChart: View {
                     let x = CGFloat(bar.index) * step
                     if let value = bar.primary {
                         let height = availableHeight * min(1, max(0, value / bound))
-                        context.fill(Path(CGRect(x: x, y: center - height, width: max(1, step - 1), height: height)), with: .color(color.opacity(0.85)))
+                        let width = max(1, step - 1)
+                        if metric == .cpu, let user = bar.secondary {
+                            let userHeight = availableHeight * min(value, max(0, user)) / bound
+                            context.fill(Path(CGRect(x: x, y: center - userHeight, width: width, height: userHeight)), with: .color(.blue))
+                            context.fill(Path(CGRect(x: x, y: center - height, width: width, height: height - userHeight)), with: .color(.orange))
+                        } else {
+                            context.fill(Path(CGRect(x: x, y: center - height, width: width, height: height)), with: .color(color.opacity(0.85)))
+                        }
                     }
                     if network, let value = bar.secondary {
                         let height = availableHeight * min(1, max(0, value / bound))
@@ -147,6 +163,7 @@ struct HistoryBarChart: View {
 }
 
 private struct PercentGauge: View {
+    let metric: Metric
     let value: Double?
     let color: Color
     var segments: [UsageBarSegment]? = nil
@@ -232,7 +249,8 @@ private struct PercentGauge: View {
         }
         .onDisappear { dismissTooltip() }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(segments == nil ? L10n.text("현재 사용률 게이지") : L10n.text("메모리 구성 게이지"))
+        .accessibilityLabel(metric == .memory ? L10n.text("메모리 구성 게이지") :
+            metric == .cpu ? L10n.text("CPU 사용률 게이지") : L10n.text("현재 사용률 게이지"))
         .accessibilityValue(accessibilitySummary)
     }
     private func updateHover(size: CGSize) {

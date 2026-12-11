@@ -100,7 +100,7 @@ import UserNotifications
                 for reading in await sampler.collect(MonitorConfiguration()) {
                     switch reading.value {
                     case .cooling(let value): print("Cooling CPU \(value.cpu.map(ValueFormat.temperature) ?? "—") GPU \(value.gpu.map(ValueFormat.temperature) ?? "—") · fans \(value.fans.map { ValueFormat.rpm($0.rpm) }.joined(separator: ", "))")
-                    case .cpu(let value): print("CPU \(ValueFormat.percent(value))")
+                    case .cpu(let value, _): print("CPU \(ValueFormat.percent(value))")
                     case .memory(let value):
                         print("Memory \(ValueFormat.memory(value.used)) / \(ValueFormat.memory(value.total)) · \(ValueFormat.percent(value.percent)) · swap \(value.swap.map(ValueFormat.memory) ?? "—") / \(value.swapTotal.map(ValueFormat.memory) ?? "—")")
                     case .network(let value): print("Network \(value.interface) ↓\(ValueFormat.rate(value.download)) ↑\(ValueFormat.rate(value.upload))")
