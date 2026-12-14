@@ -15,6 +15,13 @@ import ServiceManagement
     var needsRefresh: Bool { maintenance.needsRefresh }
     var updatingHelper: Bool { maintenance.updating }
     var helperError: String? { maintenance.error }
+    private var savedMode: CoolingMode {
+        defaults.string(forKey: "coolingMode.v1").flatMap(CoolingMode.init(rawValue:)) ?? .system
+    }
+    var requiresFanControl: Bool {
+        appliedMode != .system || savedMode != .system || awaitingSetupApproval
+    }
+    private var awaitingSetupApproval = false
     private let maintenance: FanHelperMaintenance
     private var maintenanceSubscriptions: Set<AnyCancellable> = []
     private var verifyAfterSetup = false
@@ -41,6 +48,7 @@ import ServiceManagement
     }
     func refresh() {
         maintenance.refresh()
+        if registration == .enabled { awaitingSetupApproval = false }
         if appliedMode != .system && (registration != .enabled || needsRefresh) { stop() }
     }
     func install() {
@@ -57,6 +65,7 @@ import ServiceManagement
         guard verifyAfterSetup, !busy else { return }
         verifyAfterSetup = false
         maintenance.refresh()
+        awaitingSetupApproval = registration == .requiresApproval
         guard registration == .enabled && !needsRefresh && helperError == nil else { return }
         verifyingSetup = true
         let token = generation
@@ -129,7 +138,7 @@ import ServiceManagement
             return
         }
         if !attemptedRestore, let reading {
-            let saved = defaults.string(forKey: "coolingMode.v1").flatMap(CoolingMode.init(rawValue:)) ?? .system
+            let saved = savedMode
             if busy || saved != .system && (!reading.canControl || registration != .enabled || needsRefresh) { return }
             attemptedRestore = true
             if saved != .system, reading.canControl {

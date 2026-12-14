@@ -93,7 +93,7 @@ struct SettingsView: View {
     }
     private var monitoring: some View {
         VStack(alignment: .leading, spacing: 18) {
-            LoginItemSettingsView()
+            LoginItemSettingsView(service: monitor.loginItem)
             languageSettings
             Divider()
             VStack(alignment: .leading, spacing: 8) {

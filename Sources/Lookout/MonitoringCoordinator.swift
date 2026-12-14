@@ -18,6 +18,7 @@ import LookoutCore
     let settingsState = SettingsMonitorState()
     let processDetails: ProcessDetailsStore
     let notifications = NotificationService()
+    let loginItem = LoginItemService()
     let coolingControl = CoolingControlService()
     let windowLayout = WindowLayoutClient()
     private let sampler = MetricSampler()
@@ -46,13 +47,17 @@ import LookoutCore
             self.alertEngine.configure(configuration, monitored: self.settings.configuration.enabled)
             self.publishAlerts(sound: configuration.sound)
         }.store(in: &subscriptions)
-        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).sink { [weak self] _ in
-            Task { @MainActor in
-                if self?.settings.capabilities.supports(.cooling) == true { self?.coolingControl.refresh() }
-                await self?.notifications.refreshAuthorization()
-            }
-        }.store(in: &subscriptions)
         let center = NSWorkspace.shared.notificationCenter
+        let leftSettings = center.publisher(for: NSWorkspace.didDeactivateApplicationNotification)
+            .filter { notification in
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                return app?.bundleIdentifier == "com.apple.systempreferences"
+            }
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .merge(with: leftSettings)
+            .debounce(for: .milliseconds(150), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshPermissions() }
+            .store(in: &subscriptions)
         center.publisher(for: NSWorkspace.willSleepNotification).sink { [weak self] _ in
             Task { @MainActor in self?.sleep() }
         }.store(in: &subscriptions)
@@ -159,9 +164,15 @@ import LookoutCore
         for metric in updated.keys { updated[metric]?.breakContinuity() }
         histories = updated
     }
+    private func refreshPermissions() {
+        loginItem.refresh()
+        if settings.capabilities.supports(.cooling) { coolingControl.refresh() }
+        if windowLayout.enabled { windowLayout.refresh() }
+        Task { await notifications.refreshAuthorization() }
+    }
     private func wake() {
         coolingControl.prepareToResume()
-        if settings.capabilities.supports(.cooling) { coolingControl.refresh() }
+        refreshPermissions()
         processDetails.resume()
         sleeping = false; readings.removeAll()
         if settingsState.coolingCanControl { settingsState.coolingCanControl = false }

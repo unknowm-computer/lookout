@@ -2,7 +2,7 @@ import LookoutCore
 import SwiftUI
 
 struct LoginItemSettingsView: View {
-    @StateObject private var service = LoginItemService()
+    @ObservedObject var service: LoginItemService
     @Environment(\.appearsActive) private var appearsActive
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
