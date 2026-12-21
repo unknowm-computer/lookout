@@ -27,23 +27,11 @@ public struct LayoutDisplay: Codable, Equatable, Sendable {
     public var id: String
     public var frame: LayoutRect
     public var visibleFrame: LayoutRect
-    public init(id: String, frame: LayoutRect, visibleFrame: LayoutRect) {
+    /// Vendor, model and serial together. Older snapshots and some displays lack this identifier.
+    public var hardwareDigest: Data?
+    public init(id: String, frame: LayoutRect, visibleFrame: LayoutRect, hardwareDigest: Data? = nil) {
         self.id = id; self.frame = frame; self.visibleFrame = visibleFrame
-    }
-    public static func matches(_ saved: [Self], _ current: [Self]) -> Bool {
-        guard !saved.isEmpty, saved.count == current.count,
-              Set(saved.map(\.id)).count == saved.count,
-              Set(current.map(\.id)).count == current.count else { return false }
-        return saved.allSatisfy { display in
-            current.contains { $0.id == display.id && abs($0.frame.width - display.frame.width) < 1
-                && abs($0.frame.height - display.frame.height) < 1 }
-        }
-    }
-    /// Dock/menu-bar work-area changes do not mean monitors were disconnected or rearranged.
-    public static func sameTopology(_ lhs: [Self], _ rhs: [Self]) -> Bool {
-        matches(lhs, rhs) && lhs.allSatisfy { display in
-            rhs.contains { $0.id == display.id && $0.frame == display.frame }
-        }
+        self.hardwareDigest = hardwareDigest
     }
 }
 
@@ -87,7 +75,10 @@ public struct WindowLayoutSnapshot: Codable, Equatable, Sendable {
         !displays.isEmpty && displays.count <= 16 && !windows.isEmpty && windows.count <= 200
             && date.timeIntervalSince1970.isFinite
             && Set(displays.map(\.id)).count == displays.count
-            && displays.allSatisfy { !$0.id.isEmpty && $0.id.count <= 256 && $0.frame.isValid && $0.visibleFrame.isValid }
+            && displays.allSatisfy {
+                !$0.id.isEmpty && $0.id.count <= 256 && $0.frame.isValid && $0.visibleFrame.isValid
+                    && ($0.hardwareDigest.map { $0.count == 32 } ?? true)
+            }
             && Set(windows.map(\.id)).count == windows.count
             && windows.allSatisfy { window in
                 window.pid > 0 && !window.bundleID.isEmpty && window.bundleID.count <= 512

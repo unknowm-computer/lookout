@@ -75,9 +75,19 @@ struct WindowRestoreResult {
             func rect(_ frame: CGRect) -> LayoutRect {
                 LayoutRect(x: frame.minX, y: top - frame.maxY, width: frame.width, height: frame.height)
             }
-            return LayoutDisplay(id: id, frame: rect(screen.frame), visibleFrame: rect(screen.visibleFrame))
+            let display = number.uint32Value
+            return LayoutDisplay(id: id, frame: rect(screen.frame), visibleFrame: rect(screen.visibleFrame),
+                                 hardwareDigest: Self.hardwareDigest(vendor: CGDisplayVendorNumber(display),
+                                                                    model: CGDisplayModelNumber(display),
+                                                                    serial: CGDisplaySerialNumber(display)))
         }.sorted { $0.id < $1.id }
         return result.count == screens.count ? result : []
+    }
+
+    static func hardwareDigest(vendor: UInt32, model: UInt32, serial: UInt32) -> Data? {
+        guard [vendor, model, serial].allSatisfy({ $0 != 0 && $0 != .max }) else { return nil }
+        // The snapshot needs equality only. Don't persist the monitor's raw serial number.
+        return Data(SHA256.hash(data: Data("\(vendor):\(model):\(serial)".utf8)))
     }
 
     func capture(timeBudget: TimeInterval) -> WindowLayoutSnapshot? {

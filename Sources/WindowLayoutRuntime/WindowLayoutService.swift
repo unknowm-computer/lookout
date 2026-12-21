@@ -12,6 +12,13 @@ import WindowHelperProtocol
     private enum ResumeTrigger: String {
         case systemWake, screenWake, screenUnlock
     }
+    private enum CaptureMode {
+        case normal, reconnecting, recovering
+
+        // A transient disconnect can precede the sleep notification. Give it the
+        // same settling window as a restore, without waiting forever for a wake.
+        var settlingTime: TimeInterval { self == .reconnecting ? 30 : 2 }
+    }
     @Published private(set) var permission = WindowAccessReport(trustedAPI: false, query: .notChecked)
     @Published private(set) var enabled: Bool
     @Published private(set) var trusted = false
@@ -43,7 +50,7 @@ import WindowHelperProtocol
         [current, lastGood].compactMap { $0 }.filter { $0.manuallySaved == true }.max { $0.date < $1.date }
     }
     private var wakeLayout: WindowLayoutSnapshot? { recent ?? manualLayout }
-    private var recentFrozen = false
+    private var captureMode = CaptureMode.normal
     private var generation = 0
     private var sleeping = false
     private var screensSleeping = false
@@ -215,8 +222,10 @@ import WindowHelperProtocol
     func displaysChanged() {
         guard enabled else { return }
         let displays = backend.displays()
-        freezeRecentIfDisplaysChanged(displays)
         if let observedDisplays, LayoutDisplay.sameTopology(observedDisplays, displays) { return }
+        if let reference = wakeLayout, !LayoutDisplay.sameTopology(reference.displays, displays) {
+            captureMode = .reconnecting
+        }
         observedDisplays = displays
         changedAt = now()
     }
@@ -240,6 +249,11 @@ import WindowHelperProtocol
             guard let self else { return }
             defer {
                 if self.generation == token {
+                    // An unsuccessful window write doesn't invalidate the next complete capture.
+                    if self.status == .incomplete || self.status == .displayNotReady {
+                        self.captureMode = .recovering
+                        self.changedAt = self.now()
+                    }
                     self.pending = false
                     self.busy = false
                     self.task = nil
@@ -256,10 +270,10 @@ import WindowHelperProtocol
                 }
                 let displays = self.backend.displays()
                 stable = displays == previousDisplays ? stable + 1 : 0; previousDisplays = displays
-                guard stable >= 2, LayoutDisplay.matches(saved.displays, displays) else { continue }
+                guard stable >= 2, let targets = saved.windowsForRestore(on: displays) else { continue }
                 self.status = .restoring
                 self.previewCapture?.cancel()
-                var result = self.backend.restore(saved.windows, displays: displays, identityScope: saved.windows)
+                var result = self.backend.restore(targets, displays: displays, identityScope: targets)
                 // Retry only the windows that failed, including identification and write failures.
                 if !result.failed.isEmpty {
                     do { try await Task.sleep(for: self.step) } catch { return }
@@ -273,7 +287,7 @@ import WindowHelperProtocol
                             layout: saved, displays: self.backend.displays(), report: report, trigger: trigger?.rawValue))
                         return
                     }
-                    let retry = self.backend.restore(result.failed, displays: displays, identityScope: saved.windows)
+                    let retry = self.backend.restore(result.failed, displays: displays, identityScope: targets)
                     result.restored += retry.restored; result.skipped += retry.skipped; result.failed = retry.failed
                     result.issues = retry.issues
                 }
@@ -293,7 +307,7 @@ import WindowHelperProtocol
                         if let old, let data = try? JSONEncoder().encode(old) { self.defaults.set(data, forKey: Self.backupKey) }
                     }
                     if trigger == nil { self.clearRecentLayout() }
-                    self.recentFrozen = false
+                    self.captureMode = .normal
                     self.status = .restored(result.restored, result.skipped)
                     self.observedDisplays = displays
                     self.retainWindowReferences()
@@ -354,21 +368,21 @@ import WindowHelperProtocol
 
     private func clearRecentLayout() {
         recent = nil
-        recentFrozen = false
+        captureMode = .normal
         retainWindowReferences()
     }
 
-    private func freezeRecentIfDisplaysChanged(_ displays: [LayoutDisplay]) {
-        if let recent, !LayoutDisplay.matches(recent.displays, displays) { recentFrozen = true }
-    }
-
     private func captureRecentLayout() async {
-        guard enabled, trusted, desktopAvailable, !busy, !recentFrozen, bootSessionID != nil,
-              now() - changedAt >= 2, !backend.isScreenLocked, backend.captureDisplaysAwake else { return }
+        guard enabled, trusted, desktopAvailable, !busy, bootSessionID != nil,
+              now() - changedAt >= captureMode.settlingTime, !backend.isScreenLocked, backend.captureDisplaysAwake else { return }
         let screens = backend.displays()
-        freezeRecentIfDisplaysChanged(screens)
-        guard !screens.isEmpty, !recentFrozen else { return }
-        if let reference = wakeLayout, !LayoutDisplay.matches(reference.displays, screens) { return }
+        let reference = wakeLayout
+        if let reference, !LayoutDisplay.matches(reference.displays, screens) {
+            captureMode = .reconnecting
+            changedAt = now()
+            return
+        }
+        guard !screens.isEmpty else { return }
         let token = generation
         defer { retainWindowReferences() }
         guard let candidate = backend.capture(timeBudget: 2), candidate.isValid,
@@ -378,11 +392,25 @@ import WindowHelperProtocol
         guard !Task.isCancelled, generation == token, desktopAvailable, !backend.isScreenLocked,
               backend.captureDisplaysAwake else { return }
         let finalDisplays = backend.displays()
-        freezeRecentIfDisplaysChanged(finalDisplays)
-        guard !recentFrozen, LayoutDisplay.sameTopology(screens, candidate.displays),
+        guard now() - changedAt >= captureMode.settlingTime,
+              LayoutDisplay.sameTopology(screens, candidate.displays),
               LayoutDisplay.sameTopology(screens, finalDisplays) else { return }
+        // macOS can gather the windows onto one screen while the others reappear.
+        // Preserve the previous layout until a usable sample arrives or the user saves explicitly.
+        if let reference, captureMode != .normal || !LayoutDisplay.sameTopology(reference.displays, screens),
+           windowsGatheredOnOneScreen(candidate, comparedTo: reference) { return }
         recent = candidate
+        captureMode = .normal
+        observedDisplays = finalDisplays
         lastRecentCaptureAt = candidate.date
+    }
+
+    private func windowsGatheredOnOneScreen(_ sample: WindowLayoutSnapshot, comparedTo previous: WindowLayoutSnapshot) -> Bool {
+        guard sample.windows.count > 1, Set(sample.windows.map(\.displayID)).count == 1 else { return false }
+        // Closing the apps on another display is a legitimate change, not a collapse.
+        let running = Set(sample.windows.map(\.pid))
+        let previousScreens = previous.windows.lazy.filter { running.contains($0.pid) }.map(\.displayID)
+        return Set(previousScreens).count > 1
     }
 
     private func retainWindowReferences() {

@@ -20,6 +20,71 @@ private func window(_ id: String = "external") -> LayoutWindow {
     #expect(!LayoutDisplay.matches([], []))
 }
 
+@Test func hardwareMatchRemapsChangedOrExchangedUUIDsWithoutChangingTheSnapshot() throws {
+    var a = display("A"), b = display("B", x: 0, y: 0)
+    a.hardwareDigest = Data(repeating: 1, count: 32)
+    b.hardwareDigest = Data(repeating: 2, count: 32)
+    let original = WindowLayoutSnapshot(displays: [a, b], windows: [window("A"), window("B")])
+    let saved = try #require(WindowLayoutSnapshot.decode(JSONEncoder().encode(original)))
+    #expect(saved == original)
+    a.id = "B"; b.id = "A"
+    a.frame.x -= 50; a.visibleFrame.x -= 50
+    let live = [b, a]
+    #expect(!LayoutDisplay.sameTopology(saved.displays, live))
+    let windows = try #require(saved.windowsForRestore(on: live))
+    #expect(windows.map(\.displayID) == ["B", "A"])
+    #expect(windows.map(\.id) == saved.windows.map(\.id))
+    #expect(windows[0].target(on: live)?.x == a.frame.x + 100)
+    #expect(saved == original)
+}
+
+@Test func displayMatchingRejectsMismatchedMissingOrAmbiguousHardware() {
+    var external = display(), other = display("other", x: 0, y: 0)
+    external.hardwareDigest = Data(repeating: 1, count: 32)
+    let saved = [external, other]
+    var changed = external
+    changed.hardwareDigest = Data(repeating: 2, count: 32)
+    #expect(!LayoutDisplay.matches(saved, [changed, other]))
+    changed.id = "reconnected"
+    #expect(!LayoutDisplay.matches(saved, [changed, other]))
+    changed.hardwareDigest = nil
+    #expect(!LayoutDisplay.matches(saved, [changed, other]))
+    changed.hardwareDigest = external.hardwareDigest
+    #expect(LayoutDisplay.matches(saved, [changed, other]))
+    #expect(!LayoutDisplay.sameTopology(saved, [changed, other]))
+    changed.frame.width -= 10
+    #expect(!LayoutDisplay.matches(saved, [changed, other]))
+    changed.frame = external.frame
+    other.hardwareDigest = external.hardwareDigest
+    #expect(!LayoutDisplay.matches([external, other], [changed, other]))
+    #expect(!LayoutDisplay.matches(saved, [changed, other]))
+}
+
+@Test func legacyLayoutRequiresOneUnambiguousScreenWithMatchingSizeAndRelativePosition() throws {
+    func screen(_ id: String, _ x: Double, _ y: Double, _ w: Double, _ h: Double) -> LayoutDisplay {
+        let frame = LayoutRect(x: x, y: y, width: w, height: h)
+        return LayoutDisplay(id: id, frame: frame, visibleFrame: frame)
+    }
+    let laptop = screen("laptop", 0, 0, 2056, 1329)
+    let saved = WindowLayoutSnapshot(displays: [laptop, screen("left", -518, -1692, 3008, 1692),
+        screen("old", 2490, -1692, 2560, 1440)], windows: [window("old")])
+    let legacy = try #require(WindowLayoutSnapshot.decode(JSONEncoder().encode(saved)))
+    var left = screen("left", -572, -1692, 3008, 1692)
+    var right = screen("new", 2436, -1692, 2560, 1440)
+    right.hardwareDigest = Data(repeating: 3, count: 32)
+    let live = [right, laptop, left]
+    let targets = try #require(legacy.windowsForRestore(on: live))
+    #expect(targets[0].displayID == "new")
+    #expect(targets[0].target(on: live)?.x == 2536)
+    #expect(!LayoutDisplay.matches([saved.displays[2]], [right]))
+    left.id = "alsoNew"
+    #expect(legacy.windowsForRestore(on: [laptop, left, right]) == nil)
+    left.id = "left"; right.frame.x = -3200
+    #expect(legacy.windowsForRestore(on: [laptop, left, right]) == nil)
+    right.frame.x = 2436; right.frame.width = 1920
+    #expect(legacy.windowsForRestore(on: [laptop, left, right]) == nil)
+}
+
 @Test func topologyIgnoresDockAndMenuBarChangesButDetectsDisconnectionAndRearrangement() {
     let saved = [display(), display("internal", x: 0, y: 0)]
     var workArea = saved

@@ -44,6 +44,26 @@ private func layoutFixture() -> WindowLayoutSnapshot {
     return layout
 }
 
+private func dualScreenLayout() -> WindowLayoutSnapshot {
+    var layout = layoutFixture()
+    let frame = LayoutRect(x: 1440, y: 0, width: 1920, height: 1080)
+    layout.displays.append(LayoutDisplay(id: "external", frame: frame, visibleFrame: frame,
+                                         hardwareDigest: Data(repeating: 4, count: 32)))
+    var second = layout.windows[0]
+    second.id = UUID(); second.identifier = "two"; second.displayID = "external"
+    layout.windows.append(second)
+    return layout
+}
+
+@Test @MainActor func monitorHardwareIdentityRejectsPlaceholdersAndIncludesVendorAndModel() throws {
+    let digest = AccessibilityWindowLayoutBackend.hardwareDigest
+    #expect(digest(1, 2, 0) == nil && digest(1, 2, .max) == nil)
+    #expect(digest(0, 2, 3) == nil && digest(1, .max, 3) == nil)
+    let value = try #require(digest(1, 2, 3))
+    #expect(value.count == 32 && digest(1, 2, 3) == value)
+    #expect(digest(2, 2, 3) != value && digest(1, 3, 3) != value && digest(1, 2, 4) != value)
+}
+
 private enum LayoutPauseEvent: String, CaseIterable {
     case systemSleep, screenSleep, screenLock
 
@@ -514,6 +534,94 @@ private enum LayoutPauseEvent: String, CaseIterable {
         try await Task.sleep(for: .milliseconds(2))
     }
     #expect(service.report().lastRecentCaptureAt == date)
+}
+
+@Test @MainActor func legacyManualRestoreAndRetryUseLiveDisplayIDsAndKeepDiskIDs() async throws {
+    let (name, defaults) = layoutDefaults(); defer { defaults.removePersistentDomain(forName: name) }
+    var saved = dualScreenLayout()
+    let backend = LayoutBackendFixture(saved)
+    saved.displays[1].hardwareDigest = nil
+    let data = try JSONEncoder().encode(saved)
+    defaults.set(data, forKey: WindowLayoutService.currentKey)
+    backend.screens[1].id = "new"
+    var targets = saved.windows
+    targets[1].displayID = "new"
+    backend.results = [WindowRestoreResult(restored: 1, failed: [targets[1]]), WindowRestoreResult(restored: 1)]
+    let service = WindowLayoutService(defaults: defaults, backend: backend, observe: false, step: .milliseconds(1))
+    defer { service.stop() }
+    service.setEnabled(true); service.restoreNow(); try await finish(service)
+    #expect(backend.restores == [targets, [targets[1]]])
+    #expect(backend.identityScopes == [targets, targets])
+    #expect(service.status == .restored(2, 0) && service.current == saved)
+    #expect(defaults.data(forKey: WindowLayoutService.currentKey) == data)
+}
+
+@Test @MainActor func partialWakeAfterUUIDChangeResumesOnlyCompleteDistributedMemoryCaptures() async throws {
+    let (name, defaults) = layoutDefaults(); defer { defaults.removePersistentDomain(forName: name) }
+    let saved = dualScreenLayout()
+    let data = try JSONEncoder().encode(saved)
+    defaults.set(data, forKey: WindowLayoutService.currentKey)
+    var recent = saved
+    recent.date += 60; recent.windows[0].frame.x += 40
+    let backend = LayoutBackendFixture(recent)
+    backend.captureDisplaysAwake = true
+    var uptime: TimeInterval = 0
+    let service = WindowLayoutService(defaults: defaults, backend: backend, observe: false, step: .milliseconds(1),
+                                      recentCaptureInterval: .milliseconds(5), now: { uptime })
+    defer { service.stop() }
+    service.setEnabled(true); uptime = 5
+    try await awaitMemoryLayout(recent.date, on: service)
+    backend.screens.removeLast(); service.displaysChanged()
+    service.willSleep()
+    var live = recent
+    live.displays[1].id = "new"; live.windows[1].displayID = "new"
+    backend.screens = live.displays; service.displaysChanged()
+    backend.results = [WindowRestoreResult(restored: 1, failed: [live.windows[1]]),
+                       WindowRestoreResult(failed: [live.windows[1]])]
+    service.didWake(); try await finish(service)
+    #expect(service.status == .incomplete && backend.restores == [live.windows, [live.windows[1]]])
+
+    live.date += 60
+    var collapsed = live; collapsed.windows[1].displayID = "screen"
+    backend.candidate = collapsed; uptime += 60
+    try await awaitCaptures(backend.captures + 2, on: backend)
+    #expect(service.report().lastRecentCaptureAt == recent.date)
+    var partial = live; partial.savedWithOmissions = true
+    backend.candidate = partial
+    try await awaitCaptures(backend.captures + 2, on: backend)
+    #expect(service.report().lastRecentCaptureAt == recent.date)
+
+    live.windows[1].frame.x += 75
+    backend.candidate = live
+    try await awaitMemoryLayout(live.date, on: service)
+    #expect(service.status == .incomplete && service.restoreReport?.failed == 1)
+    #expect(defaults.data(forKey: WindowLayoutService.currentKey) == data && service.lastGood == nil)
+    service.screenDidLock(); service.screenDidUnlock(); try await finish(service)
+    #expect(backend.restores.last == live.windows && service.status == .restored(2, 0))
+}
+
+@Test(arguments: [false, true])
+@MainActor func periodicCaptureRecoversAfterReconnectWithOrWithoutWakeTimeout(timeout: Bool) async throws {
+    let (name, defaults) = layoutDefaults(); defer { defaults.removePersistentDomain(forName: name) }
+    let first = dualScreenLayout(), backend = LayoutBackendFixture(first)
+    backend.captureDisplaysAwake = true
+    var uptime: TimeInterval = 0
+    let service = WindowLayoutService(defaults: defaults, backend: backend, observe: false, step: .milliseconds(1),
+                                      attempts: 4, recentCaptureInterval: .milliseconds(5), now: { uptime })
+    defer { service.stop() }
+    service.setEnabled(true); uptime = 5
+    try await awaitMemoryLayout(first.date, on: service)
+    backend.screens.removeLast(); service.displaysChanged()
+    if timeout {
+        service.screensDidSleep(); service.screensDidWake(); try await finish(service)
+        #expect(service.status == .displayNotReady)
+    }
+    var next = first; next.date += 60; next.windows[0].frame.x += 100
+    backend.candidate = next
+    backend.screens = next.displays; service.displaysChanged()
+    uptime += 60
+    try await awaitMemoryLayout(next.date, on: service)
+    #expect(backend.restores.isEmpty && service.current == nil && !service.pending)
 }
 
 @Test(arguments: LayoutPauseEvent.allCases)
